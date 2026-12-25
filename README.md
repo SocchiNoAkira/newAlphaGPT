@@ -56,6 +56,7 @@
 | **[04 · 债券/可转债/场外基金](docs/04_plan_fixed_income_cb_funds.md)** | **`tracks/bond_duration/`** (4A)<br>**`tracks/cb_enhance/`** (4B)<br>**`tracks/fund_dca/`** (4C) | 三条独立稳健专线：<br>**4A** 国债久期轮动<br>**4B** 可转债双低+强赎排雷<br>**4C** 支付宝场外基金智能定投 | ⭐⭐⭐⭐<br>稳健理财 | 1~3 万起 | 债/基月频<br>转债周频 | 按个人理财习惯选开 |
 | **[05 · 美股港股 & 全天候配置](docs/05_plan_overseas_and_multi_asset.md)** | **`tracks/us_hk_etf/`** (5A)<br>**`tracks/all_weather/`** (5B) | **5A** 海外美股/港股 ETF 直投专线<br>**5B** 家庭全天候风险平价 + AI 围栏动态配置专线 | ⭐⭐⭐⭐<br>终极组合 | 3 万元起 | 周频 / 月频 | 长期家庭资产配置 |
 | **[06 · 决策指南与开发路线图](docs/06_roadmap_and_decision_guide.md)** | 工程落地总计划 | 按资金量与风险选第一站、4 阶段开发里程碑、8 条新手避坑铁律 | 必读指南 | — | — | 拍板开写代码前必看 |
+| **[07 · V2 精准度升级蓝图](docs/07_v2_accuracy_upgrade_plan.md)** | V2 架构与算法演进 | 4 处已坐实漏洞修复、保留丰富因子+场景归一化、10 年滚动重训、A/B/C 三选手+轻量级数学裁判 | 进阶路线图 | — | — | 归档备查（先试点 1A & 3 再全推） |
 
 ---
 
@@ -115,3 +116,4 @@
 * `docs/04_plan_fixed_income_cb_funds.md` —— 方案四：`bond_duration`、`cb_enhance`、`fund_dca` 三条独立稳健专线
 * `docs/05_plan_overseas_and_multi_asset.md` —— 方案五：`us_hk_etf` 与 `all_weather` 两条独立专线
 * `docs/06_roadmap_and_decision_guide.md` —— 零基础选型决策表、四阶段施工图与 8 条避坑铁律
+* `docs/07_v2_accuracy_upgrade_plan.md` —— V2 量化精准度升级蓝图（4 大支柱：漏洞修补、保留丰富因子与场景归一化、10 年滚动重训、三选手+轻量级数学裁判）
