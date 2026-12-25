@@ -1,0 +1,56 @@
+track_id: gold_macro
+track_name: "方案2 · 黄金ETF跨市场宏观择时专线"
+schedule_time: "09:15 / 15:35"
+snapshot_id: gold_macro_v1
+default_source: tencent_em
+
+data_range:
+  start_date: "2016-01-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2016-06-01"
+  train_end: "2021-12-31"
+  val_start: "2022-01-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+domestic_universe:
+  - { code: "518880.SH", name: "华安黄金ETF", category: "黄金主标的", is_money: false }
+  - { code: "510300.SH", name: "沪深300ETF(参考)", category: "权益参考", is_money: false }
+  - { code: "511260.SH", name: "十年国债ETF(参考)", category: "债券参考", is_money: false }
+  - { code: "511880.SH", name: "银华日利ETF", category: "现金避险", is_money: true }
+
+macro_universe:
+  - { code: "GC=F", name: "COMEX黄金期货", category: "国际金价", is_macro_ref: false }
+  - { code: "DX-Y.NYB", name: "美元指数DXY", category: "美元", is_macro_ref: true }
+  - { code: "^TNX", name: "美债10Y收益率", category: "利率", is_macro_ref: true }
+  - { code: "CNY=X", name: "美元兑人民币汇率", category: "汇率", is_macro_ref: true }
+
+primary_code: "518880.SH"
+equity_ref_code: "510300.SH"
+bond_ref_code: "511260.SH"
+harbor_cash_code: "511880.SH"
+
+rules:
+  t_plus: 0
+  lot_size: 100
+  buy_fee_rate: 0.0003
+  sell_fee_rate: 0.0003
+  slippage_rate: 0.0001
+  bank_gold_fee_rate: 0.005
+  target_vol: 0.20
+  overnight_jump_cap: 0.03
+  initial_capital: 100000.0
+  currency: "CNY"
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 35
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.65

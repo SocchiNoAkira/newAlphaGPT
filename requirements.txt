@@ -1,0 +1,14 @@
+# newAlphaGPT 核心依赖（Python 3.12 推荐，PyTorch 默认走 CPU 版本以避免旧款 GPU CUDA 兼容报错）
+torch>=2.2.0
+numpy>=1.26.0
+pandas>=2.2.0
+pyarrow>=15.0.0
+PyYAML>=6.0.1
+python-dotenv>=1.0.0
+requests>=2.31.0
+akshare>=1.14.0
+baostock>=0.8.8
+streamlit>=1.35.0
+plotly>=5.20.0
+tqdm>=4.66.0
+pytest>=8.0.0

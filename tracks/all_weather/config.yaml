@@ -1,0 +1,52 @@
+track_id: all_weather
+track_name: "方案5B · 家庭全天候多资产动态配置专线"
+schedule_time: "15:35 (月频/±5%阈值)"
+snapshot_id: all_weather_v1
+default_source: tencent_em
+
+data_range:
+  start_date: "2017-01-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2017-12-01"
+  train_end: "2021-12-31"
+  val_start: "2022-01-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+universe:
+  - { code: "510300.SH", name: "沪深300ETF(中国权益)", category: "中国权益", w_min: 0.05, w_max: 0.35, is_qdii: false, is_money: false }
+  - { code: "513500.SH", name: "标普500ETF(全球权益)", category: "全球权益", w_min: 0.05, w_max: 0.35, is_qdii: true, max_premium: 0.03, is_money: false }
+  - { code: "511260.SH", name: "十年国债ETF(抗衰退)", category: "长期国债", w_min: 0.15, w_max: 0.55, is_qdii: false, is_money: false }
+  - { code: "518880.SH", name: "黄金ETF(抗通胀)", category: "黄金", w_min: 0.05, w_max: 0.30, is_qdii: false, is_money: false }
+  - { code: "511880.SH", name: "银华日利ETF(现金底仓)", category: "现金短债", w_min: 0.05, w_max: 0.50, is_qdii: false, is_money: true }
+
+equity_ref_code: "510300.SH"
+bond_ref_code: "511260.SH"
+qdii_code: "513500.SH"
+cash_code: "511880.SH"
+
+rules:
+  lambda_tilt: 0.40
+  rebalance_period_days: 20
+  drift_threshold: 0.05
+  vol_window: 60
+  max_qdii_premium: 0.03
+  lot_size: 100
+  buy_fee_rate: 0.0002
+  sell_fee_rate: 0.0002
+  slippage_rate: 0.0001
+  initial_capital: 100000.0
+  currency: "CNY"
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 35
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.70

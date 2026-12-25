@@ -1,0 +1,70 @@
+track_id: etf_global_macro
+track_name: "方案1A · 全球大类核心ETF轮动专线"
+schedule_time: "15:35"
+snapshot_id: etf_global_macro_v1
+default_source: tencent_em
+
+data_range:
+  start_date: "2016-01-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2016-06-01"
+  train_end: "2021-12-31"
+  val_start: "2022-01-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+# 9 flagship low-correlation global macro ETFs (real A-share listed)
+universe:
+  - { code: "510300.SH", name: "沪深300ETF", category: "A股宽基", t_plus: 1, is_qdii: false, is_harbor: false, is_money: false, max_premium: null }
+  - { code: "510880.SH", name: "红利ETF", category: "A股防御", t_plus: 1, is_qdii: false, is_harbor: false, is_money: false, max_premium: null }
+  - { code: "159915.SZ", name: "创业板ETF", category: "A股成长", t_plus: 1, is_qdii: false, is_harbor: false, is_money: false, max_premium: null }
+  - { code: "513130.SH", name: "恒生科技ETF", category: "港股科技", t_plus: 0, is_qdii: true, is_harbor: false, is_money: false, max_premium: 0.03 }
+  - { code: "513100.SH", name: "纳指ETF", category: "美股科技", t_plus: 0, is_qdii: true, is_harbor: false, is_money: false, max_premium: 0.03 }
+  - { code: "513500.SH", name: "标普500ETF", category: "美股宽基", t_plus: 0, is_qdii: true, is_harbor: false, is_money: false, max_premium: 0.03 }
+  - { code: "518880.SH", name: "黄金ETF", category: "贵金属避险", t_plus: 0, is_qdii: false, is_harbor: false, is_money: false, max_premium: null }
+  - { code: "511260.SH", name: "十年国债ETF", category: "固收避险", t_plus: 0, is_qdii: false, is_harbor: true, is_money: false, max_premium: null }
+  - { code: "511880.SH", name: "银华日利ETF", category: "现金避险", t_plus: 0, is_qdii: false, is_harbor: true, is_money: true, max_premium: null }
+
+risky_codes:
+  - "510300.SH"
+  - "510880.SH"
+  - "159915.SZ"
+  - "513130.SH"
+  - "513100.SH"
+  - "513500.SH"
+  - "518880.SH"
+  - "511260.SH"
+
+harbor_bond_code: "511260.SH"
+harbor_cash_code: "511880.SH"
+
+rules:
+  top_k: 2
+  buffer_rank: 3
+  rebalance_freq: "weekly"   # weekly vs biweekly raced automatically on Walk-Forward Validation!
+  abs_momentum_shield: true
+  shield_ma_window: 60
+  max_qdii_premium: 0.03
+  lot_size: 100
+  buy_fee_rate: 0.0002
+  sell_fee_rate: 0.0002
+  slippage_rate: 0.0001
+  initial_capital: 100000.0
+  min_amount_cny: 30000000.0
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 45
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  dropout_prob: 0.35
+  dropout_count: 1
+  dominance_limit: 0.85
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.65
+  min_val_sharpe: 0.30

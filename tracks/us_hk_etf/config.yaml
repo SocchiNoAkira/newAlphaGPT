@@ -1,0 +1,59 @@
+track_id: us_hk_etf
+track_name: "方案5A · 美股/海外核心ETF轮动专线(USD)"
+schedule_time: "05:30 (美东收盘后)"
+snapshot_id: us_hk_etf_v1
+default_source: yahoo
+
+data_range:
+  start_date: "2016-12-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2017-03-01"
+  train_end: "2021-12-31"
+  val_start: "2022-01-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+universe:
+  - { code: "SPY", name: "标普500ETF", category: "美股大盘" }
+  - { code: "QQQ", name: "纳斯达克100ETF", category: "美股科技" }
+  - { code: "GLD", name: "SPDR黄金ETF", category: "黄金" }
+  - { code: "TLT", name: "20年美债ETF", category: "长美债" }
+  - { code: "IEF", name: "7-10年美债ETF", category: "中美债" }
+  - { code: "KWEB", name: "中概互联ETF", category: "中概股" }
+  - { code: "SHY", name: "1-3年短美债ETF", category: "美元现金避险" }
+
+macro_universe:
+  - { code: "^VIX", name: "VIX恐慌指数" }
+  - { code: "^TNX", name: "10Y美债收益率" }
+  - { code: "^IRX", name: "3M短美债利率" }
+
+traded_codes: ["SPY", "QQQ", "GLD", "TLT", "IEF", "KWEB", "SHY"]
+risky_codes: ["SPY", "QQQ", "GLD", "TLT", "IEF", "KWEB"]
+benchmark_code: "SPY"
+harbor_cash_code: "SHY"
+
+rules:
+  top_k: 2
+  buffer_rank: 3
+  shield_ma_window: 60
+  vix_panic_threshold: 35.0
+  t_plus: 0
+  lot_size: 1
+  buy_fee_rate: 0.0001
+  sell_fee_rate: 0.0001
+  slippage_rate: 0.0001
+  initial_capital: 20000.0
+  currency: "USD"
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 35
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.65

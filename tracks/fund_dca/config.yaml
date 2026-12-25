@@ -1,0 +1,52 @@
+track_id: fund_dca
+track_name: "方案4C · 场外公募基金智能定投增强专线"
+schedule_time: "14:00 (15:00截止前留1小时)"
+snapshot_id: fund_dca_v1
+default_source: tencent_em
+
+data_range:
+  start_date: "2016-06-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2017-06-01"
+  train_end: "2021-12-31"
+  val_start: "2022-01-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+universe:
+  - { code: "000051.OF", fund_code: "000051", name: "华夏沪深300联接A", category: "A股宽基", share_class: "A", buy_fee_rate: 0.0012, sell_fee_lt_1y: 0.0050 }
+  - { code: "000216.OF", fund_code: "000216", name: "华安黄金ETF联接A", category: "黄金避险", share_class: "A", buy_fee_rate: 0.0012, sell_fee_lt_1y: 0.0050 }
+  - { code: "040046.OF", fund_code: "040046", name: "华安纳斯达克100联接A", category: "美股QDII", share_class: "A", buy_fee_rate: 0.0012, sell_fee_lt_1y: 0.0050 }
+  - { code: "007467.OF", fund_code: "007467", name: "华泰柏瑞红利低波联接C", category: "红利防守", share_class: "C", buy_fee_rate: 0.0000, sell_fee_lt_1y: 0.0000 }
+  - { code: "000171.OF", fund_code: "000171", name: "易方达裕丰回报债券A", category: "稳健固收", share_class: "A", buy_fee_rate: 0.0008, sell_fee_lt_1y: 0.0050 }
+  - { code: "001595.OF", fund_code: "001595", name: "天弘中证银行联接C", category: "高息金融", share_class: "C", buy_fee_rate: 0.0000, sell_fee_lt_1y: 0.0000 }
+
+equity_ref_code: "000051.OF"
+bond_ref_code: "000171.OF"
+
+rules:
+  top_k: 2
+  buffer_rank: 3
+  rebalance_period_days: 20
+  min_hold_days: 30          # Hard lock >= 30 calendar days to eliminate 1.5% 7-day penalty!
+  settle_lag_days: 2         # T+2 cash settlement delay on fund switches
+  buy_fee_rate: 0.0005       # Fallback default; per-fund A/C rates in universe override this
+  sell_fee_rate: 0.0
+  limited_buy_weight_cap: 0.05  # Realistic retail daily cap when sgzt == 限制大额申购
+  lot_size: 1
+  base_monthly_dca: 2000.0
+  initial_capital: 100000.0
+  currency: "CNY"
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 35
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.65

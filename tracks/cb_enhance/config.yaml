@@ -1,0 +1,51 @@
+track_id: cb_enhance
+track_name: "方案4B · 可转债双低增强 [研究实验·历史下修受限]"
+research_status: "RESEARCH_ONLY_CONV_PX_LIMITED"
+schedule_time: "15:40"
+snapshot_id: cb_enhance_v1
+default_source: tencent_em
+
+data_range:
+  start_date: "2019-06-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2020-06-01"
+  train_end: "2022-06-30"
+  val_start: "2022-07-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+pool_config:
+  target_active_count: 28
+  target_delisted_count: 10
+  max_issue_scale_b: 80.0     # Avoid giant bank-only skew while keeping real sample
+
+harbor_cash_code: "511880.SH"
+
+rules:
+  top_k: 8
+  buffer_rank: 12
+  rebalance_freq: "weekly"
+  t_plus: 0
+  lot_size: 10
+  buy_fee_rate: 0.0001
+  sell_fee_rate: 0.0001
+  slippage_rate: 0.0003
+  max_price_demon: 150.0
+  max_prem_demon: 0.30
+  redeem_hit_limit: 12
+  min_rem_years: 0.5
+  initial_capital: 100000.0
+  currency: "CNY"
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 35
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.65

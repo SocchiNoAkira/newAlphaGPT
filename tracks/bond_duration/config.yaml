@@ -1,0 +1,56 @@
+track_id: bond_duration
+track_name: "方案4A · 债券ETF久期轮动专线"
+schedule_time: "15:35"
+snapshot_id: bond_duration_v1
+default_source: tencent_em
+
+data_range:
+  start_date: "2017-01-01"
+  end_date: "2026-12-24"
+
+splits:
+  train_start: "2018-01-01"
+  train_end: "2021-12-31"
+  val_start: "2022-01-01"
+  val_end: "2023-12-31"
+  test_start: "2024-01-01"
+  test_end: "2026-12-24"
+
+universe:
+  - { code: "511090.SH", name: "30年国债ETF", category: "超长久期", is_bond: true, is_money: false }
+  - { code: "511260.SH", name: "十年国债ETF", category: "长久期核心", is_bond: true, is_money: false }
+  - { code: "511520.SH", name: "政金债ETF(7-10Y)", category: "中长久期", is_bond: true, is_money: false }
+  - { code: "511010.SH", name: "国债ETF(5Y)", category: "中久期", is_bond: true, is_money: false }
+  - { code: "511220.SH", name: "城投债ETF", category: "信用债", is_bond: true, is_money: false }
+  - { code: "511360.SH", name: "短融ETF", category: "短久期避险", is_bond: true, is_money: false }
+  - { code: "511880.SH", name: "银华日利ETF", category: "现金避险", is_bond: true, is_money: true }
+  - { code: "510300.SH", name: "沪深300ETF(跷跷板参考)", category: "参考基准", is_bond: false, is_money: false }
+
+traded_codes: ["511090.SH", "511260.SH", "511520.SH", "511010.SH", "511220.SH", "511360.SH", "511880.SH"]
+equity_ref_code: "510300.SH"
+long_ref_code: "511260.SH"
+harbor_short_code: "511360.SH"
+harbor_cash_code: "511880.SH"
+
+rules:
+  top_k: 2
+  buffer_rank: 3
+  min_hold_days: 10
+  vol_spike_ratio: 2.2
+  t_plus: 0
+  lot_size: 100
+  buy_fee_rate: 0.00005
+  sell_fee_rate: 0.00005
+  slippage_rate: 0.00005
+  initial_capital: 100000.0
+  currency: "CNY"
+
+training:
+  formula_len: 7
+  batch_size: 128
+  steps_per_arch: 35
+  lr: 0.0025
+  lord_decay: 0.001
+  entropy_coef: 0.02
+  ensemble_max_size: 4
+  ensemble_max_corr: 0.70
