@@ -851,7 +851,7 @@ elif selected == "多专线总览":
             "3种子均值": seed_stat_str,
             "相对最强基线": f"{excess:+.2%}" if excess is not None else "—",
             "最强基线": base_m.get("label", "—") if base_m else "—",
-            "训练硬件": meta.get("device_used", "cpu") if meta else "—",
+            "训练硬件": meta.get("device_used", "—") if meta else "—",
             "最新信号日": sig["signal_date"] if sig else "—",
         })
 

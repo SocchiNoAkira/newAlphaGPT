@@ -1,12 +1,14 @@
 """Track 4A (Bond ETF Duration Rotation) low-turnover backtester & baselines."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
 
-from core_platform.core_utils.metrics import compute_metrics, fast_yearly_score
+from core_platform.core_utils.metrics import compute_metrics
 
 
 def _prepare_bond_cache(panel: dict[str, Any]) -> dict[str, np.ndarray]:
@@ -214,102 +216,174 @@ def simulate_bond_rotation(
     return {"nav": nav_s, "turnovers": to_s, "metrics": m, "trades": trades, "dominance_ratio": dom}
 
 
-def fast_score_bond(score_mat: np.ndarray, panel: dict[str, Any], start_idx: int, end_idx: int) -> float:
-    """Pure-NumPy low-vol bond fitness scorer with anti-cash-gaming Calmar cap & min_vol floor."""
+def batch_score_bond_tensor(
+    scores_b: torch.Tensor,
+    panel: dict[str, Any],
+    start_idx: int,
+    end_idx: int,
+) -> torch.Tensor:
+    """Pure-PyTorch batched GPU low-vol bond scorer with anti-cash-gaming floor ([U, N, T] -> [U])."""
+    u = scores_b.shape[0]
+    dev = scores_b.device
+    if u == 0:
+        return torch.empty(0, device=dev, dtype=torch.float32)
+    n_days = end_idx - start_idx + 1
+    if n_days < 10:
+        return torch.full((u,), -5.0, device=dev, dtype=torch.float32)
+
     cache = _prepare_bond_cache(panel)
     cfg = panel["cfg"]
     rules = cfg["rules"]
     codes = panel["codes"]
-    mask = panel["tradable_mask"]
-    ret_oo = cache["ret_oo"]
-    hc, ma20, vol5, vol60 = cache["hc"], cache["ma20"], cache["vol5"], cache["vol60"]
+    mask_np = panel["tradable_mask"]
     cost = float(rules["buy_fee_rate"]) + float(rules["slippage_rate"])
     short_idx = codes.index(cfg["harbor_short_code"])
     cash_idx = codes.index(cfg["harbor_cash_code"])
     spike_lim = float(rules["vol_spike_ratio"])
     min_hold = int(rules["min_hold_days"])
     top_k = int(rules["top_k"])
+    n = len(codes)
 
-    n, n_days = len(codes), end_idx - start_idx + 1
-    nav = np.ones(n_days, dtype=np.float64)
-    tos = np.zeros(n_days, dtype=np.float64)
-    cur_w = np.zeros(n, dtype=np.float64)
-    held_days = 999
-    hold_cnt = np.zeros(n, dtype=np.float64)
-
-    for k in range(1, n_days):
-        t = start_idx + k
-        sig_t = t - 1
-        cash_w = max(0.0, 1.0 - float(cur_w.sum()))
-        step_ret = float(np.dot(cur_w, ret_oo[:, t])) + cash_w * ret_oo[cash_idx, t]
-        hold_cnt += cur_w
-        wa = cur_w * (1.0 + ret_oo[:, t])
-        ca = cash_w * (1.0 + ret_oo[cash_idx, t])
-        tot_after = float(wa.sum() + ca)
-        cur_w = wa / tot_after if tot_after > 1e-9 else cur_w
-
-        emergency = False
+    g_cache = panel.setdefault("_gpu_cache", {})
+    g_key = ("4a", str(dev), int(start_idx), int(end_idx))
+    gc = g_cache.get(g_key)
+    if gc is None:
+        ret_oo_sub = cache["ret_oo"][:, start_idx : end_idx + 1].copy()
+        ret_oo_sub[:, 0] = 0.0
+        hc, ma20, vol5, vol60 = cache["hc"], cache["ma20"], cache["vol5"], cache["vol60"]
+        spike_np = np.zeros((n, len(panel["dates"])), dtype=bool)
         for i in range(n):
-            if cur_w[i] > 0.05 and i != short_idx and i != cash_idx and vol5[i, sig_t] > spike_lim * max(vol60[i, sig_t], 1e-4) and np.isfinite(ma20[i, sig_t]) and hc[i, sig_t] < ma20[i, sig_t]:
-                emergency = True
-                break
-        tgt_w = cur_w.copy()
-        if emergency:
-            safe_idx = short_idx if mask[short_idx, sig_t] else cash_idx
-            tgt_w[:] = 0.0
-            tgt_w[safe_idx] = 1.0
-            held_days = 0
-        elif held_days >= min_hold or cur_w.sum() < 0.5:
-            valid = np.where(mask[:, sig_t])[0]
-            if len(valid) > 0:
-                sc_v = score_mat[valid, sig_t]
-                order = valid[np.argsort(-sc_v, kind="mergesort")]
-                tgt_w[:] = 0.0
-                if len(order) <= top_k:
-                    entries = [(int(ci), 1.0 / len(order)) for ci in order]
-                else:
-                    cutoff_sc = float(score_mat[order[top_k - 1], sig_t])
-                    above = [int(ci) for ci in order if float(score_mat[ci, sig_t]) > cutoff_sc + 1e-10]
-                    tied = [int(ci) for ci in order if abs(float(score_mat[ci, sig_t]) - cutoff_sc) <= 1e-10]
-                    unit_w = 1.0 / max(top_k, 1)
-                    entries = [(ci, unit_w) for ci in above]
-                    rem_k = top_k - len(above)
-                    if tied and rem_k > 0:
-                        tw = (rem_k * unit_w) / len(tied)
-                        entries.extend((ci, tw) for ci in tied)
-                for ci, slot in entries:
-                    if ci != short_idx and ci != cash_idx and vol5[ci, sig_t] > spike_lim * max(vol60[ci, sig_t], 1e-4) and hc[ci, sig_t] < ma20[ci, sig_t]:
-                        tgt_w[short_idx if mask[short_idx, sig_t] else cash_idx] += slot
-                    else:
-                        tgt_w[ci] += slot
-                if float(np.abs(tgt_w - cur_w).sum()) > 0.05:
-                    held_days = 0
-        else:
-            held_days += 1
-        diff = float(np.abs(tgt_w - cur_w).sum())
-        tos[k] = diff * 0.5
-        cur_w = tgt_w
-        nav[k] = nav[k - 1] * max(1.0 + step_ret - diff * cost, 0.01)
+            if i in (short_idx, cash_idx):
+                continue
+            spike_np[i] = (vol5[i] > spike_lim * np.maximum(vol60[i], 1e-4)) & np.isfinite(ma20[i]) & (hc[i] < ma20[i])
+        # Decision event ticks: k=1, every day where any bond spikes, plus min_hold cadence
+        ev_set = {1}
+        for k in range(1, n_days):
+            sig_t = start_idx + k - 1
+            if bool(spike_np[:, sig_t].any()) or (k % max(1, min_hold) == 1):
+                ev_set.add(k)
+        ev_ks = sorted(ev_set)
+        ev_ends = ev_ks[1:] + [n_days]
+        ev_sig_ts = np.array([start_idx + k - 1 for k in ev_ks], dtype=np.int64)
+        lengths_np = np.array([e - s for s, e in zip(ev_ks, ev_ends)], dtype=np.int64)
 
-    rets = np.diff(nav) / np.maximum(nav[:-1], 1e-9)
-    ann_vol = float(np.std(rets) * np.sqrt(252.0))
-    if ann_vol < 0.008:
-        return -2.5  # Block permanent cash-hiding / Calmar gaming!
+        g_cum_np = np.cumprod(np.maximum(1.0 + ret_oo_sub, 1e-3), axis=1).T  # [n_days, N]
+        seg_g_np = np.stack([g_cum_np[e - 1] / np.maximum(g_cum_np[s - 1], 1e-6) for s, e in zip(ev_ks, ev_ends)], axis=0)  # [R, N]
+        # Intra-segment asset growth factors relative to start of each segment (at k-1=s-1)
+        rel_g_np = np.ones((n_days, n), dtype=np.float64)
+        for r_i, (s, e) in enumerate(zip(ev_ks, ev_ends)):
+            rel_g_np[s:e] = g_cum_np[s:e] / np.maximum(g_cum_np[s - 1], 1e-6)
+
+        trad_r = torch.tensor(mask_np[:, ev_sig_ts], dtype=torch.bool, device=dev)
+        spike_r = torch.tensor(spike_np[:, ev_sig_ts], dtype=torch.bool, device=dev)
+        ev_sig_t = torch.tensor(ev_sig_ts, dtype=torch.long, device=dev)
+        ev_ks_t = torch.tensor(ev_ks, dtype=torch.long, device=dev)
+        lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
+        seg_g_t = torch.tensor(seg_g_np, dtype=torch.float32, device=dev)
+        rel_g_t = torch.tensor(rel_g_np, dtype=torch.float32, device=dev)
+        step_ret_cash_t = torch.tensor(ret_oo_sub[cash_idx], dtype=torch.float32, device=dev)
+        safe_py = [short_idx if bool(x) else cash_idx for x in mask_np[short_idx, ev_sig_ts]]
+        gc = (trad_r, spike_r, safe_py, ev_sig_t, ev_ks_t, lengths_t, seg_g_t, rel_g_t, step_ret_cash_t)
+        g_cache[g_key] = gc
+
+    trad_r, spike_r, safe_py, ev_sig_t, ev_ks_t, lengths_t, seg_g_t, rel_g_t, step_ret_cash_t = gc
+    r_cnt = int(ev_sig_t.numel())
+    lengths_f = lengths_t.to(torch.float32)
+
+    scores_r = torch.nan_to_num(scores_b.index_select(2, ev_sig_t).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    sc_masked = torch.where(trad_r.unsqueeze(0), scores_r, torch.full_like(scores_r, -1e9))
+    sorted_sc, _ = torch.sort(sc_masked, dim=1, descending=True, stable=True)
+
+    cur_w = torch.zeros((u, n), dtype=torch.float32, device=dev)
+    held_days = torch.full((u,), 999.0, dtype=torch.float32, device=dev)
+    nav_cur = torch.ones(u, dtype=torch.float32, device=dev)
+    hold_cnt = torch.zeros((u, n), dtype=torch.float32, device=dev)
+    w_seg = torch.zeros((u, r_cnt, n), dtype=torch.float32, device=dev)
+    nav_seg_anchor = torch.ones((u, r_cnt), dtype=torch.float32, device=dev)
+    fee_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    to_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    unit_w = 1.0 / max(top_k, 1)
+
+    for r in range(r_cnt):
+        sp_j = spike_r[:, r].unsqueeze(0)
+        vj = trad_r[:, r].unsqueeze(0)
+        safe_idx = safe_py[r]
+
+        emergency = ((cur_w > 0.05) & sp_j).any(dim=1)
+        need_rebal = (~emergency) & ((held_days >= float(min_hold)) | (cur_w.sum(dim=1) < 0.5))
+
+        # Tie-safe target weight construction with zero positional bias
+        sc_j = sc_masked[:, :, r]
+        v_cnt = vj.sum(dim=1, keepdim=True).to(torch.float32)
+        if n <= top_k:
+            raw_tgt = vj.to(torch.float32) / v_cnt.clamp(min=1.0)
+        else:
+            cutoff = sorted_sc[:, top_k - 1 : top_k, r]
+            above = vj & (sc_j > cutoff + 1e-10)
+            tied = vj & ((sc_j - cutoff).abs() <= 1e-10)
+            ab_cnt = above.sum(dim=1, keepdim=True).to(torch.float32)
+            td_cnt = tied.sum(dim=1, keepdim=True).to(torch.float32).clamp(min=1.0)
+            rem_k = (float(top_k) - ab_cnt).clamp(min=0.0)
+            raw_tgt = torch.where(
+                v_cnt <= float(top_k),
+                vj.to(torch.float32) / v_cnt.clamp(min=1.0),
+                above.to(torch.float32) * unit_w + tied.to(torch.float32) * (rem_k * unit_w / td_cnt),
+            )
+        # Redirect any spike-flagged bond slot to safe harbor
+        sp_amt = (raw_tgt * sp_j.to(torch.float32)).sum(dim=1)
+        raw_tgt = torch.where(sp_j, torch.zeros_like(raw_tgt), raw_tgt)
+        raw_tgt[:, safe_idx] = raw_tgt[:, safe_idx] + sp_amt
+
+        emg_tgt = torch.zeros_like(cur_w)
+        emg_tgt[:, safe_idx] = 1.0
+        tgt_w = torch.where(emergency.unsqueeze(1), emg_tgt, torch.where(need_rebal.unsqueeze(1), raw_tgt, cur_w))
+
+        diff = (tgt_w - cur_w).abs().sum(dim=1)
+        to_r[:, r] = diff * 0.5
+        fee_r[:, r] = diff * cost
+        chg_big = diff > 0.05
+        held_days = torch.where(emergency | (need_rebal & chg_big), torch.zeros_like(held_days), held_days + lengths_f[r])
+
+        # Record segment starting state & hold counts
+        nav_seg_anchor[:, r] = nav_cur
+        # Note: fee is deducted at segment entry day k_r (matches exact simulate_bond_rotation Step C)
+        w_seg[:, r, :] = tgt_w
+        hold_cnt = hold_cnt + tgt_w * lengths_f[r]
+
+        # Advance across segment with exact natural drift
+        cash_w = (1.0 - tgt_w.sum(dim=1)).clamp(min=0.0)
+        sg = seg_g_t[r]  # [N]
+        sc_cash = sg[cash_idx]
+        port_mult = (tgt_w * sg.unsqueeze(0)).sum(dim=1) + cash_w * sc_cash
+        nav_cur = (nav_cur * (port_mult - diff * cost).clamp(min=0.01)).clamp(min=1e-4)
+        cur_w = tgt_w * sg.unsqueeze(0) / port_mult.clamp(min=1e-6).unsqueeze(1)
+
+    # Reconstruct exact daily NAV curve across all n_days using precomputed intra-segment rel_g
+    w_daily = torch.repeat_interleave(w_seg, lengths_t, dim=1)  # [U, n_days-1, N]
+    cash_daily = (1.0 - w_daily.sum(dim=2)).clamp(min=0.0)
+    anc_daily = torch.repeat_interleave(nav_seg_anchor, lengths_t, dim=1)  # [U, n_days-1]
+    fee_daily = torch.repeat_interleave(fee_r, lengths_t, dim=1)
+    rel_sub = rel_g_t[1:].unsqueeze(0)  # [1, n_days-1, N]
+    mult_daily = (w_daily * rel_sub).sum(dim=2) + cash_daily * rel_sub[:, :, cash_idx]
+    nav_rest = (anc_daily * (mult_daily - fee_daily).clamp(min=0.01)).clamp(min=1e-4)
+    nav_arr = torch.cat([torch.ones((u, 1), dtype=torch.float32, device=dev), nav_rest], dim=1)
+
+    rets = (nav_arr[:, 1:] / nav_arr[:, :-1].clamp(min=1e-9)) - 1.0
+    sqrt_252 = math.sqrt(252.0)
+    ann_vol = rets.std(dim=1, unbiased=False) * sqrt_252
     years = max(n_days / 252.0, 1.0 / 252.0)
-    ann_ret = float((nav[-1] / nav[0]) ** (1.0 / years) - 1.0)
-    sharpe = float(((rets.mean() - 0.015 / 252.0) / (np.std(rets) + 1e-9)) * np.sqrt(252.0))
-    peak = np.maximum.accumulate(nav)
-    max_dd = float(abs(np.min(nav / np.maximum(peak, 1e-9) - 1.0)))
-    calmar = min(float(ann_ret / max(max_dd, 1e-4)), 4.0)
-    ann_to = float(np.mean(tos) * 252.0)
-    dom = float(hold_cnt.max() / max(hold_cnt.sum(), 1e-9))
+    ann_ret = (nav_arr[:, -1] / nav_arr[:, 0].clamp(min=1e-9)).clamp(min=1e-12).pow(1.0 / years) - 1.0
+    sharpe = ((rets.mean(dim=1) - 0.015 / 252.0) / (rets.std(dim=1, unbiased=False) + 1e-9)) * sqrt_252
+    peak = torch.cummax(nav_arr, dim=1).values
+    max_dd = (nav_arr / peak.clamp(min=1e-9) - 1.0).min(dim=1).values.abs()
+    calmar = (ann_ret / max_dd.clamp(min=1e-4)).clamp(max=4.0)
+    ann_to = (to_r.sum(dim=1) / max(n_days, 1)) * 252.0
+    dom = hold_cnt.max(dim=1).values / hold_cnt.sum(dim=1).clamp(min=1e-9)
 
     sc = 0.7 * sharpe + 0.5 * calmar + ann_ret * 12.0 - max_dd * 10.0
-    if ann_to > 5.0:
-        sc -= (ann_to - 5.0) * 0.25
-    if dom > 0.85:
-        sc -= (dom - 0.85) * 4.0
-    return float(np.clip(sc, -8.0, 12.0))
+    sc = sc - (ann_to - 5.0).clamp(min=0.0) * 0.25 - (dom - 0.85).clamp(min=0.0) * 4.0
+    sc = torch.where(ann_vol < 0.008, torch.full_like(sc, -2.5), sc)
+    return torch.nan_to_num(sc, nan=-5.0, posinf=12.0, neginf=-8.0).clamp(-8.0, 12.0)
 
 
 def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int) -> dict[str, Any]:

@@ -6,6 +6,9 @@ from __future__ import annotations
 from typing import Any, Callable
 
 import numpy as np
+import torch
+
+from core_platform.core_utils.causal import cs_rank
 
 
 def _average_rank_1d(vals: np.ndarray) -> np.ndarray:
@@ -33,28 +36,17 @@ def rank_average_scores(
     mats: list[np.ndarray],
     mask_np: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Tie-safe cross-sectional average-rank ensemble combiner across [N, T] matrices."""
+    """Vectorized tie-safe cross-sectional average-rank ensemble combiner across [N, T] matrices."""
     if not mats:
         raise ValueError("rank_average_scores requires at least one score matrix")
-    n, t_len = mats[0].shape
-    acc = np.zeros((n, t_len), dtype=np.float64)
-    for raw in mats:
-        arr = np.nan_to_num(np.asarray(raw, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
-        rk = np.zeros((n, t_len), dtype=np.float64)
-        for t in range(t_len):
-            if mask_np is not None:
-                m = mask_np[:, t]
-                cnt = int(m.sum())
-                if cnt <= 0:
-                    continue
-                if cnt == 1:
-                    rk[m, t] = 0.5
-                else:
-                    rk[m, t] = _average_rank_1d(arr[m, t])
-            else:
-                rk[:, t] = _average_rank_1d(arr[:, t])
-        acc += rk
-    return acc / float(len(mats))
+    stacked = np.stack(
+        [np.nan_to_num(np.asarray(raw, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0) for raw in mats],
+        axis=0,
+    )
+    t_in = torch.from_numpy(stacked)
+    t_mask = None if mask_np is None else torch.from_numpy(np.asarray(mask_np, dtype=bool))
+    rk = cs_rank(t_in, t_mask)
+    return rk.mean(dim=0).numpy()
 
 
 def _date_idx(dates: list[str], target: str, is_end: bool = False) -> int:
@@ -179,47 +171,58 @@ def score_matrix_corr(
         c = float(np.corrcoef(va, vb)[0, 1])
         return c if np.isfinite(c) else 0.0
 
-    corrs: list[float] = []
-    a_stds: list[float] = []
-    b_stds: list[float] = []
-    for t in range(s_i, e_i, max(1, stride)):
-        if mask_np is not None:
-            m = mask_np[:, t]
-            if m.sum() < 3:
-                continue
-            va = a_arr[m, t]
-            vb = b_arr[m, t]
-        else:
-            va = a_arr[:, t]
-            vb = b_arr[:, t]
-        sa = float(np.std(va))
-        sb = float(np.std(vb))
-        a_stds.append(sa)
-        b_stds.append(sb)
-        if sa < 1e-8 or sb < 1e-8:
-            continue
-        c = float(np.corrcoef(va, vb)[0, 1])
-        if np.isfinite(c):
-            corrs.append(c)
-    if (a_stds and float(np.mean(a_stds)) < 1e-4) or (b_stds and float(np.mean(b_stds)) < 1e-4):
+    step = max(1, stride)
+    a_sub = a_arr[:, s_i:e_i:step]
+    b_sub = b_arr[:, s_i:e_i:step]
+    if mask_np is not None:
+        m_sub = np.asarray(mask_np[:, s_i:e_i:step], dtype=bool)
+    else:
+        m_sub = np.ones_like(a_sub, dtype=bool)
+
+    cnt = m_sub.sum(axis=0)
+    ok_cols = cnt >= 3
+    if not np.any(ok_cols):
+        return 0.0
+    m_ok = m_sub[:, ok_cols].astype(np.float64)
+    c_ok = cnt[ok_cols].astype(np.float64)
+    a_ok = a_sub[:, ok_cols] * m_ok
+    b_ok = b_sub[:, ok_cols] * m_ok
+    a_mean = a_ok.sum(axis=0, keepdims=True) / c_ok[None, :]
+    b_mean = b_ok.sum(axis=0, keepdims=True) / c_ok[None, :]
+    da = (a_ok - a_mean) * m_ok
+    db = (b_ok - b_mean) * m_ok
+    sa = np.sqrt((da * da).sum(axis=0) / c_ok)
+    sb = np.sqrt((db * db).sum(axis=0) / c_ok)
+    if float(np.mean(sa)) < 1e-4 or float(np.mean(sb)) < 1e-4:
         return 1.0  # Constant-cross-section formula treated as clone!
-    return float(np.mean(corrs)) if corrs else 0.0
+    valid_pair = (sa >= 1e-8) & (sb >= 1e-8)
+    if not np.any(valid_pair):
+        return 0.0
+    cov = (da[:, valid_pair] * db[:, valid_pair]).sum(axis=0) / c_ok[valid_pair]
+    corrs = cov / (sa[valid_pair] * sb[valid_pair])
+    corrs = corrs[np.isfinite(corrs)]
+    return float(np.mean(corrs)) if len(corrs) else 0.0
 
 
 def _mean_cs_std(mat: np.ndarray, mask_np: np.ndarray | None, s_idx: int, e_idx: int, stride: int = 3) -> float:
     arr = np.nan_to_num(np.asarray(mat, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    s_i = max(0, int(s_idx))
+    e_i = min(arr.shape[1], int(e_idx) + 1)
     if arr.shape[0] <= 1:
-        return float(np.std(arr[0, max(0, int(s_idx)) : min(arr.shape[1], int(e_idx) + 1)]))
-    stds: list[float] = []
-    for t in range(max(0, int(s_idx)), min(arr.shape[1], int(e_idx) + 1), max(1, stride)):
-        if mask_np is not None:
-            m = mask_np[:, t]
-            if m.sum() < 2:
-                continue
-            stds.append(float(np.std(arr[m, t])))
-        else:
-            stds.append(float(np.std(arr[:, t])))
-    return float(np.mean(stds)) if stds else 0.0
+        return float(np.std(arr[0, s_i:e_i]))
+    step = max(1, stride)
+    sub = arr[:, s_i:e_i:step]
+    m_sub = np.ones_like(sub, dtype=bool) if mask_np is None else np.asarray(mask_np[:, s_i:e_i:step], dtype=bool)
+    cnt = m_sub.sum(axis=0)
+    ok_cols = cnt >= 2
+    if not np.any(ok_cols):
+        return 0.0
+    m_ok = m_sub[:, ok_cols].astype(np.float64)
+    c_ok = cnt[ok_cols].astype(np.float64)
+    s_ok = sub[:, ok_cols] * m_ok
+    mean = s_ok.sum(axis=0, keepdims=True) / c_ok[None, :]
+    var = (((s_ok - mean) * m_ok) ** 2).sum(axis=0) / c_ok
+    return float(np.mean(np.sqrt(np.maximum(var, 0.0))))
 
 
 def select_diverse_ensemble(
@@ -236,6 +239,7 @@ def select_diverse_ensemble(
     min_size: int = 1,
     degrade_tol: float = 0.01,
     min_cs_std: float = 1e-4,
+    eval_cache: dict[tuple[int, ...], dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Anti-clone greedy forward-stepwise Walk-Forward ensemble builder.
     Each candidate dict must have: `tokens`, `arch`, `train_score`, `mat`.
@@ -253,7 +257,12 @@ def select_diverse_ensemble(
         if cs_s < min_cs_std:
             continue
         non_const.append(cand)
-        ev = eval_wf_fn(cand["mat"])
+        if eval_cache is not None and key in eval_cache:
+            ev = eval_cache[key]
+        else:
+            ev = eval_wf_fn(cand["mat"])
+            if eval_cache is not None:
+                eval_cache[key] = ev
         item = dict(cand)
         item.update({
             "wf_score": float(ev["wf_score"]),

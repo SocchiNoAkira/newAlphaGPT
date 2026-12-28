@@ -1,10 +1,12 @@
 """Track 5B (All-Weather 5-ETF) exact box-simplex projection, risk parity & fenced AI tilt backtester."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
 
 from core_platform.core_utils.metrics import compute_metrics
 
@@ -31,6 +33,53 @@ def project_box_simplex(w: np.ndarray, w_min: np.ndarray, w_max: np.ndarray) -> 
         if ssum <= 0:
             break
         res = np.clip(res + diff * (slack / ssum), w_min, w_max)
+    return res
+
+
+def project_box_simplex_batch_np(w_mat: np.ndarray, w_min: np.ndarray, w_max: np.ndarray) -> np.ndarray:
+    """Vectorized Euclidean box-simplex projection over [L, N] (100% parity with project_box_simplex)."""
+    lo = np.min(w_mat - w_max[None, :], axis=1, keepdims=True) - 1.0
+    hi = np.max(w_mat - w_min[None, :], axis=1, keepdims=True) + 1.0
+    for _ in range(20):
+        mid = 0.5 * (lo + hi)
+        proj = np.clip(w_mat - mid, w_min[None, :], w_max[None, :])
+        over = np.sum(proj, axis=1, keepdims=True) > 1.0
+        lo = np.where(over, mid, lo)
+        hi = np.where(over, hi, mid)
+    res = np.clip(w_mat - 0.5 * (lo + hi), w_min[None, :], w_max[None, :])
+    for _ in range(3):
+        diff = 1.0 - np.sum(res, axis=1, keepdims=True)
+        need = np.abs(diff) > 1e-8
+        if not np.any(need):
+            break
+        slack = np.where(diff > 0.0, w_max[None, :] - res, res - w_min[None, :])
+        ssum = np.maximum(np.sum(slack, axis=1, keepdims=True), 1e-12)
+        upd = np.clip(res + diff * (slack / ssum), w_min[None, :], w_max[None, :])
+        res = np.where(need & (np.sum(slack, axis=1, keepdims=True) > 0.0), upd, res)
+    return res
+
+
+def project_box_simplex_batch_tensor(
+    w: torch.Tensor,
+    w_min: torch.Tensor,
+    w_max: torch.Tensor,
+) -> torch.Tensor:
+    """Loop-free batched GPU Euclidean box-simplex projection over [..., N]."""
+    lo = (w - w_max).min(dim=-1, keepdim=True).values - 1.0
+    hi = (w - w_min).max(dim=-1, keepdim=True).values + 1.0
+    for _ in range(20):
+        mid = 0.5 * (lo + hi)
+        proj = torch.clamp(w - mid, min=w_min, max=w_max)
+        over = proj.sum(dim=-1, keepdim=True) > 1.0
+        lo = torch.where(over, mid, lo)
+        hi = torch.where(over, hi, mid)
+    res = torch.clamp(w - 0.5 * (lo + hi), min=w_min, max=w_max)
+    for _ in range(3):
+        diff = 1.0 - res.sum(dim=-1, keepdim=True)
+        slack = torch.where(diff > 0.0, w_max - res, res - w_min)
+        ssum = slack.sum(dim=-1, keepdim=True)
+        upd = torch.clamp(res + diff * (slack / ssum.clamp(min=1e-12)), min=w_min, max=w_max)
+        res = torch.where((diff.abs() > 1e-8) & (ssum > 0.0), upd, res)
     return res
 
 
@@ -121,6 +170,36 @@ def simulate_all_weather(
     days_since = rebal_p
     hold_cnt = np.zeros(n)
 
+    # Precompute ALL daily fenced target weights in ONE vectorized box-simplex projection!
+    sig_slice = score_mat[:, start_idx:end_idx].T.astype(np.float64)  # [n_days-1, N]
+    rp_slice = rp_w[:, start_idx:end_idx].T
+    sc_std = np.std(sig_slice, axis=1, keepdims=True)
+    sc_mean = np.mean(sig_slice, axis=1, keepdims=True)
+    z_all = np.where(sc_std > 1e-6, (sig_slice - sc_mean) / (sc_std + 1e-6), 0.0)
+    raw_tgts = rp_slice * (1.0 + lam * np.tanh(z_all))
+    w_min_mat = np.broadcast_to(w_min[None, :], raw_tgts.shape).copy()
+    w_max_mat = np.broadcast_to(w_max[None, :], raw_tgts.shape).copy()
+    prem_flag = prem_mat[qdii_idx, start_idx:end_idx] > max_prem
+    if np.any(prem_flag):
+        w_max_mat[prem_flag, qdii_idx] = w_min[qdii_idx]
+        raw_tgts[prem_flag, qdii_idx] = w_min[qdii_idx]
+    # Fast vectorized projection sharing per-row upper bounds
+    lo = np.min(raw_tgts - w_max_mat, axis=1, keepdims=True) - 1.0
+    hi = np.max(raw_tgts - w_min_mat, axis=1, keepdims=True) + 1.0
+    for _ in range(20):
+        mid = 0.5 * (lo + hi)
+        proj = np.clip(raw_tgts - mid, w_min_mat, w_max_mat)
+        over = np.sum(proj, axis=1, keepdims=True) > 1.0
+        lo = np.where(over, mid, lo)
+        hi = np.where(over, hi, mid)
+    tgt_all = np.clip(raw_tgts - 0.5 * (lo + hi), w_min_mat, w_max_mat)
+    for _ in range(3):
+        diff_s = 1.0 - np.sum(tgt_all, axis=1, keepdims=True)
+        slack = np.where(diff_s > 0.0, w_max_mat - tgt_all, tgt_all - w_min_mat)
+        ssum = np.sum(slack, axis=1, keepdims=True)
+        upd = np.clip(tgt_all + diff_s * (slack / np.maximum(ssum, 1e-12)), w_min_mat, w_max_mat)
+        tgt_all = np.where((np.abs(diff_s) > 1e-8) & (ssum > 0.0), upd, tgt_all)
+
     for k in range(1, n_days):
         t = start_idx + k
         sig_t = t - 1
@@ -132,10 +211,7 @@ def simulate_all_weather(
 
         # Step B: Check monthly or ±5% drift EVERY trading day (eliminates k%5 start-phase MaxDD artifact!)
         day_fee, day_to = 0.0, 0.0
-        tgt_w = compute_fenced_target(
-            score_mat[:, sig_t], rp_w[:, sig_t], w_min, w_max,
-            lam=lam, qdii_idx=qdii_idx, qdii_prem=float(prem_mat[qdii_idx, sig_t]), max_prem=max_prem,
-        )
+        tgt_w = tgt_all[k - 1]
         max_drift = float(np.max(np.abs(cur_w - tgt_w)))
         if days_since >= rebal_p or max_drift >= drift_thr or k == 1:
             diff = tgt_w - cur_w
@@ -163,66 +239,134 @@ def simulate_all_weather(
     return {"nav": nav_s, "turnovers": to_s, "metrics": m, "trades": trades, "dominance_ratio": dom}
 
 
-def fast_score_aw(score_mat: np.ndarray, panel: dict[str, Any], tr_s: int, tr_e: int) -> float:
-    """Ultra-fast pure-NumPy all-weather fitness scorer (30x faster than pandas loop!)."""
+def batch_score_aw_tensor(
+    scores_b: torch.Tensor,
+    panel: dict[str, Any],
+    tr_s: int,
+    tr_e: int,
+) -> torch.Tensor:
+    """Pure-PyTorch batched GPU All-Weather scorer ([U, N, T] -> [U], zero syncs!)."""
+    u = scores_b.shape[0]
+    dev = scores_b.device
+    if u == 0:
+        return torch.empty(0, device=dev, dtype=torch.float32)
+    n_days = tr_e - tr_s + 1
+    if n_days < 15:
+        return torch.full((u,), -5.0, device=dev, dtype=torch.float32)
+
     cache = _prepare_aw_cache(panel)
     cfg = panel["cfg"]
     rules = cfg["rules"]
-    w_min, w_max = panel["w_min"], panel["w_max"]
+    w_min_np, w_max_np = panel["w_min"], panel["w_max"]
     qdii_idx = panel["codes"].index(cfg["qdii_code"])
     prem_mat = panel["premium_rate"].values.T.astype(np.float64)
-    rp_w, ret_oo = cache["rp_w"], cache["ret_oo"]
     cost = float(rules["buy_fee_rate"]) + float(rules["slippage_rate"])
     rebal_p = int(rules["rebalance_period_days"])
     drift_thr = float(rules["drift_threshold"])
     max_prem = float(rules["max_qdii_premium"])
     lam = float(rules["lambda_tilt"])
+    n = len(panel["codes"])
 
-    n_days = tr_e - tr_s + 1
-    nav = np.ones(n_days, dtype=np.float64)
-    tos = np.zeros(n_days, dtype=np.float64)
-    cur_w = rp_w[:, tr_s].copy()
-    days_since = rebal_p
+    g_cache = panel.setdefault("_gpu_cache", {})
+    g_key = ("5b", str(dev), int(tr_s), int(tr_e))
+    gc = g_cache.get(g_key)
+    if gc is None:
+        check_ks = [k for k in range(1, n_days) if k == 1 or (tr_s + k) % 5 == 0]
+        check_ends = check_ks[1:] + [n_days]
+        sig_ts_np = np.array([tr_s + k - 1 for k in check_ks], dtype=np.int64)
+        lengths_np = np.array([e - s for s, e in zip(check_ks, check_ends)], dtype=np.int64)
 
-    for k in range(1, n_days):
-        t = tr_s + k
-        sig_t = t - 1
-        r_vec = ret_oo[:, t]
-        port_r = float(np.dot(cur_w, r_vec))
-        w_after = cur_w * (1.0 + r_vec)
-        cur_w = w_after / max(float(w_after.sum()), 1e-9)
+        ret_sub = cache["ret_oo"][:, tr_s : tr_e + 1].copy()
+        ret_sub[:, 0] = 0.0
+        g_cum_np = np.cumprod(np.maximum(1.0 + ret_sub, 1e-3), axis=1).T  # [n_days, N]
+        seg_g_np = np.stack([g_cum_np[e - 1] / np.maximum(g_cum_np[s - 1], 1e-6) for s, e in zip(check_ks, check_ends)], axis=0)
+        rel_g_np = np.ones((n_days, n), dtype=np.float64)
+        for s, e in zip(check_ks, check_ends):
+            rel_g_np[s:e] = g_cum_np[s:e] / np.maximum(g_cum_np[s - 1], 1e-6)
 
-        day_fee = 0.0
-        if days_since >= rebal_p or k == 1 or t % 5 == 0:
-            tgt_w = compute_fenced_target(score_mat[:, sig_t], rp_w[:, sig_t], w_min, w_max, lam=lam, qdii_idx=qdii_idx, qdii_prem=float(prem_mat[qdii_idx, sig_t]), max_prem=max_prem)
-            if days_since >= rebal_p or float(np.max(np.abs(cur_w - tgt_w))) >= drift_thr or k == 1:
-                diff_abs = float(np.abs(tgt_w - cur_w).sum())
-                tos[k] = diff_abs * 0.5
-                day_fee = diff_abs * cost
-                cur_w = tgt_w
-                days_since = 0
-            else:
-                days_since += 1
-        else:
-            days_since += 1
-        nav[k] = nav[k - 1] * max(1.0 + port_r - day_fee, 0.05)
+        rp_r_np = cache["rp_w"][:, sig_ts_np].T  # [R, N]
+        w_min_mat_np = np.broadcast_to(w_min_np[None, :], rp_r_np.shape).copy()
+        w_max_mat_np = np.broadcast_to(w_max_np[None, :], rp_r_np.shape).copy()
+        prem_flag = prem_mat[qdii_idx, sig_ts_np] > max_prem
+        w_max_mat_np[prem_flag, qdii_idx] = w_min_np[qdii_idx]
 
-    rets = np.diff(nav) / np.maximum(nav[:-1], 1e-9)
-    ann_vol = float(np.std(rets) * np.sqrt(252.0))
-    if ann_vol < 0.015:
-        return -2.5
+        rp_r_t = torch.tensor(rp_r_np, dtype=torch.float32, device=dev)
+        w_min_t = torch.tensor(w_min_mat_np, dtype=torch.float32, device=dev).unsqueeze(0)  # [1, R, N]
+        w_max_t = torch.tensor(w_max_mat_np, dtype=torch.float32, device=dev).unsqueeze(0)
+        prem_mask_t = torch.tensor(prem_flag, dtype=torch.bool, device=dev)
+        has_prem = bool(prem_flag.any())
+        init_w_t = torch.tensor(cache["rp_w"][:, tr_s], dtype=torch.float32, device=dev)
+        sig_ts_t = torch.tensor(sig_ts_np, dtype=torch.long, device=dev)
+        lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
+        seg_g_t = torch.tensor(seg_g_np, dtype=torch.float32, device=dev)
+        rel_g_t = torch.tensor(rel_g_np, dtype=torch.float32, device=dev)
+        gc = (rp_r_t, w_min_t, w_max_t, prem_mask_t, has_prem, init_w_t, sig_ts_t, lengths_t, seg_g_t, rel_g_t, check_ks)
+        g_cache[g_key] = gc
+
+    rp_r_t, w_min_t, w_max_t, prem_mask_t, has_prem, init_w_t, sig_ts_t, lengths_t, seg_g_t, rel_g_t, check_ks = gc
+    r_cnt = int(sig_ts_t.numel())
+    lengths_f = lengths_t.to(torch.float32)
+
+    # Compute ALL [U, R, N] fenced target weights in ONE loop-free batched GPU projection!
+    sc_r = torch.nan_to_num(scores_b.index_select(2, sig_ts_t).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0).transpose(1, 2)  # [U, R, N]
+    sc_std = sc_r.std(dim=2, unbiased=False, keepdim=True)
+    sc_mean = sc_r.mean(dim=2, keepdim=True)
+    z = torch.where(sc_std > 1e-6, (sc_r - sc_mean) / (sc_std + 1e-6), torch.zeros_like(sc_r))
+    raw_tgt = rp_r_t.unsqueeze(0) * (1.0 + lam * torch.tanh(z))
+    if has_prem:
+        raw_tgt[:, prem_mask_t, qdii_idx] = w_min_t[:, prem_mask_t, qdii_idx]
+    tgt_all = project_box_simplex_batch_tensor(raw_tgt, w_min_t, w_max_t)  # [U, R, N]
+
+    cur_w = init_w_t.unsqueeze(0).expand(u, n).clone()
+    days_since = torch.full((u,), float(rebal_p), dtype=torch.float32, device=dev)
+    nav_cur = torch.ones(u, dtype=torch.float32, device=dev)
+    w_seg = torch.zeros((u, r_cnt, n), dtype=torch.float32, device=dev)
+    nav_seg_anchor = torch.ones((u, r_cnt), dtype=torch.float32, device=dev)
+    fee_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    to_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+
+    for r in range(r_cnt):
+        tw = tgt_all[:, r, :]
+        max_drift = (tw - cur_w).abs().max(dim=1).values
+        do_rb = (days_since >= float(rebal_p)) | (max_drift >= drift_thr) | (r == 0)
+        diff = (tw - cur_w).abs().sum(dim=1)
+        d_fee = torch.where(do_rb, diff * cost, torch.zeros_like(diff))
+        d_to = torch.where(do_rb, diff * 0.5, torch.zeros_like(diff))
+        held_w = torch.where(do_rb.unsqueeze(1), tw, cur_w)
+        days_since = torch.where(do_rb, torch.zeros_like(days_since), days_since + lengths_f[r])
+
+        nav_seg_anchor[:, r] = nav_cur
+        w_seg[:, r, :] = held_w
+        fee_r[:, r] = d_fee
+        to_r[:, r] = d_to
+
+        sg = seg_g_t[r]
+        port_mult = (held_w * sg.unsqueeze(0)).sum(dim=1)
+        nav_cur = (nav_cur * (port_mult - d_fee).clamp(min=0.05)).clamp(min=1e-4)
+        cur_w = held_w * sg.unsqueeze(0) / port_mult.clamp(min=1e-6).unsqueeze(1)
+
+    w_daily = torch.repeat_interleave(w_seg, lengths_t, dim=1)
+    anc_daily = torch.repeat_interleave(nav_seg_anchor, lengths_t, dim=1)
+    fee_daily = torch.repeat_interleave(fee_r, lengths_t, dim=1)
+    rel_sub = rel_g_t[1:].unsqueeze(0)
+    mult_daily = (w_daily * rel_sub).sum(dim=2)
+    nav_rest = (anc_daily * (mult_daily - fee_daily).clamp(min=0.05)).clamp(min=1e-4)
+    nav_arr = torch.cat([torch.ones((u, 1), dtype=torch.float32, device=dev), nav_rest], dim=1)
+
+    rets = (nav_arr[:, 1:] / nav_arr[:, :-1].clamp(min=1e-9)) - 1.0
+    sqrt_252 = math.sqrt(252.0)
+    ann_vol = rets.std(dim=1, unbiased=False) * sqrt_252
     years = max(n_days / 252.0, 1.0 / 252.0)
-    ann_ret = float((nav[-1] / nav[0]) ** (1.0 / years) - 1.0)
-    sharpe = float(((rets.mean() - 0.02 / 252.0) / (np.std(rets) + 1e-9)) * np.sqrt(252.0))
-    peak = np.maximum.accumulate(nav)
-    max_dd = float(abs(np.min(nav / np.maximum(peak, 1e-9) - 1.0)))
-    calmar = min(float(ann_ret / max(max_dd, 1e-4)), 5.0)
-    ann_to = float(np.mean(tos) * 252.0)
+    ann_ret = (nav_arr[:, -1] / nav_arr[:, 0].clamp(min=1e-9)).clamp(min=1e-12).pow(1.0 / years) - 1.0
+    sharpe = ((rets.mean(dim=1) - 0.02 / 252.0) / (rets.std(dim=1, unbiased=False) + 1e-9)) * sqrt_252
+    peak = torch.cummax(nav_arr, dim=1).values
+    max_dd = (nav_arr / peak.clamp(min=1e-9) - 1.0).min(dim=1).values.abs()
+    calmar = (ann_ret / max_dd.clamp(min=1e-4)).clamp(max=5.0)
+    ann_to = (to_r.sum(dim=1) / max(n_days, 1)) * 252.0
 
-    sc = 0.7 * sharpe + 0.5 * calmar + ann_ret * 8.0 - max_dd * 6.0
-    if ann_to > 6.0:
-        sc -= (ann_to - 6.0) * 0.2
-    return float(np.clip(sc, -8.0, 12.0))
+    sc = 0.7 * sharpe + 0.5 * calmar + ann_ret * 8.0 - max_dd * 6.0 - (ann_to - 6.0).clamp(min=0.0) * 0.2
+    sc = torch.where(ann_vol < 0.015, torch.full_like(sc, -2.5), sc)
+    return torch.nan_to_num(sc, nan=-5.0, posinf=12.0, neginf=-8.0).clamp(-8.0, 12.0)
 
 
 def _run_drift_bh(ret_oo: np.ndarray, init_w: np.ndarray, start_idx: int, end_idx: int) -> np.ndarray:

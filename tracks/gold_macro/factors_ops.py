@@ -20,8 +20,8 @@ from core_platform.core_utils.vm_core import FormulaVocab, OperatorSpec
 def _ts_corr_20(a: torch.Tensor, b: torch.Tensor, window: int = 20, eps: float = 1e-6) -> torch.Tensor:
     ac = torch.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
     bc = torch.nan_to_num(b, nan=0.0, posinf=0.0, neginf=0.0)
-    wa = _safe_pad_left(ac, window - 1, 0.0).unfold(1, window, 1)
-    wb = _safe_pad_left(bc, window - 1, 0.0).unfold(1, window, 1)
+    wa = _safe_pad_left(ac, window - 1, 0.0).unfold(-1, window, 1)
+    wb = _safe_pad_left(bc, window - 1, 0.0).unfold(-1, window, 1)
     am = wa - wa.mean(dim=-1, keepdim=True)
     bm = wb - wb.mean(dim=-1, keepdim=True)
     cov = (am * bm).sum(dim=-1)

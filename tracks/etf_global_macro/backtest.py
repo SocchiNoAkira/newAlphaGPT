@@ -5,8 +5,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
 
-from core_platform.core_utils.metrics import compute_metrics, fast_yearly_score
+from core_platform.core_utils.metrics import (
+    compute_metrics,
+    fast_yearly_score_batch_tensor,
+    precompute_year_bounds,
+)
 
 
 def _compute_ma_array(arr: np.ndarray, window: int) -> np.ndarray:
@@ -438,66 +443,60 @@ def compute_baselines(
     }
 
 
-def score_formula_anti_cheat(
-    score_mat: np.ndarray,
+def batch_score_1a_tensor(
+    scores_b: torch.Tensor,
     panel: dict[str, Any],
     start_idx: int,
     end_idx: int,
-    rebalance_freq: str = "daily",
+    rebalance_freq: str = "weekly",
     weighting: str = "equal",
     dropout_count: int = 1,
     dominance_limit: float = 0.85,
+    use_dropout: bool = False,
     rng: np.random.Generator | None = None,
     phase_offset: int = 0,
-) -> float:
-    """Ultra-fast anti-cheating RL reward: Universe Dropout + Yearly Bucket Worst-Year + Dominance Penalty."""
+) -> torch.Tensor:
+    """Pure-PyTorch batched GPU anti-cheating scorer for Track 1A ([U, N, T] -> [U], zero syncs!)."""
     if rebalance_freq == "staggered_biweekly":
-        s0 = score_formula_anti_cheat(
-            score_mat, panel, start_idx, end_idx, rebalance_freq="biweekly", weighting=weighting,
-            dropout_count=dropout_count, dominance_limit=dominance_limit, rng=rng, phase_offset=0,
+        s0 = batch_score_1a_tensor(
+            scores_b, panel, start_idx, end_idx, rebalance_freq="biweekly", weighting=weighting,
+            dropout_count=dropout_count, dominance_limit=dominance_limit,
+            use_dropout=use_dropout, rng=rng, phase_offset=0,
         )
-        s1 = score_formula_anti_cheat(
-            score_mat, panel, start_idx, end_idx, rebalance_freq="biweekly", weighting=weighting,
-            dropout_count=0, dominance_limit=dominance_limit, rng=None, phase_offset=1,
+        s1 = batch_score_1a_tensor(
+            scores_b, panel, start_idx, end_idx, rebalance_freq="biweekly", weighting=weighting,
+            dropout_count=0, dominance_limit=dominance_limit,
+            use_dropout=False, rng=None, phase_offset=1,
         )
-        return float(0.5 * (s0 + s1))
-    c_data = _prepare_panel_cache(panel, int(panel["cfg"]["rules"]["shield_ma_window"]))
+        return 0.5 * (s0 + s1)
+
+    u = scores_b.shape[0]
+    dev = scores_b.device
+    if u == 0:
+        return torch.empty(0, device=dev, dtype=torch.float32)
+    n_days = end_idx - start_idx
+    if n_days <= 0:
+        return torch.full((u,), -5.0, device=dev, dtype=torch.float32)
+
+    rules = panel["cfg"]["rules"]
+    ma_win = int(rules["shield_ma_window"])
+    c_data = _prepare_panel_cache(panel, ma_win)
     codes = panel["codes"]
     risky_idxs = c_data["risky_idxs"]
     bond_idx = c_data["bond_idx"]
     cash_idx = c_data["cash_idx"]
-    prem = c_data["prem"]
-    oto_rets = c_data["oto_rets"]
-    week_end = c_data["week_end"]
-    years_arr = c_data["years_arr"][start_idx:end_idx]
-    tradable = panel["tradable_mask"]
-    qdii_flags = c_data["qdii_flags"]
-    bond_ok_arr = c_data["bond_ok_arr"]
-    risky_ok_mat = c_data["risky_ok_mat"]
-
-    drop_set: set[int] = set()
-    if dropout_count > 0 and rng is not None:
-        pool = [i for i in risky_idxs if codes[i] != panel["cfg"]["harbor_bond_code"]]
-        picked = rng.choice(pool, size=min(dropout_count, len(pool) - 3), replace=False)
-        drop_set = set(int(x) for x in picked)
-
-    active_risky = [i for i in risky_idxs if i not in drop_set]
-    rules = panel["cfg"]["rules"]
     top_k = int(rules["top_k"])
     buffer_rank = int(rules["buffer_rank"])
     use_shield = bool(rules["abs_momentum_shield"])
     max_prem_lim = float(rules.get("max_qdii_premium", 0.03))
     one_way_cost = float(rules["buy_fee_rate"] + rules["slippage_rate"])
-
     n_codes = len(codes)
-    n_days = end_idx - start_idx
-    if n_days <= 0:
-        return -5.0
 
-    # Precompute rebalance day offsets (cacheable per frequency, phase & slice)
-    rk_key = ("_rebal_ks", rebalance_freq, int(phase_offset), start_idx, end_idx)
-    rk_cached = c_data.get(rk_key)
-    if rk_cached is None:
+    g_cache = panel.setdefault("_gpu_cache", {})
+    g_key = ("1a", str(dev), ma_win, int(start_idx), int(end_idx), rebalance_freq, int(phase_offset))
+    gc = g_cache.get(g_key)
+    if gc is None:
+        week_end = c_data["week_end"]
         if rebalance_freq == "weekly":
             rebal_ks = [k for k in range(n_days) if k == 0 or week_end[start_idx + k]]
         elif rebalance_freq == "biweekly":
@@ -510,59 +509,101 @@ def score_formula_anti_cheat(
                         rebal_ks.append(k)
         else:
             rebal_ks = list(range(n_days))
-        rebal_arr = np.array(rebal_ks, dtype=np.int32)
-        lengths = np.diff(np.append(rebal_arr, n_days))
-        rk_cached = (rebal_ks, lengths)
-        c_data[rk_key] = rk_cached
-    else:
-        rebal_ks, lengths = rk_cached
+        rebal_arr = np.array(rebal_ks, dtype=np.int64)
+        lengths_np = np.diff(np.append(rebal_arr, n_days))
+        rebal_ts_np = start_idx + rebal_arr
 
-    prev_w = np.zeros(n_codes, dtype=np.float64)
-    prev_w[cash_idx] = 1.0
-    held: set[int] = set()
-    n_rebal = len(rebal_ks)
-    w_period = np.zeros((n_rebal, n_codes), dtype=np.float64)
-    tos = np.zeros(n_days, dtype=np.float64)
-    tx_costs = np.zeros(n_days, dtype=np.float64)
-    hold_days = np.zeros(n_codes, dtype=np.int32)
+        trad_r = torch.tensor(panel["tradable_mask"][:, rebal_ts_np], dtype=torch.bool, device=dev)
+        risky_ok_r = torch.tensor(c_data["risky_ok_mat"][:, rebal_ts_np], dtype=torch.bool, device=dev)
+        bond_ok_r = torch.tensor(c_data["bond_ok_arr"][rebal_ts_np], dtype=torch.bool, device=dev)
+        qdii_f = np.array(c_data["qdii_flags"], dtype=bool)[:, None]
+        qdii_blk_r = torch.tensor(qdii_f & (c_data["prem"][:, rebal_ts_np] > max_prem_lim), dtype=torch.bool, device=dev)
+        inv_vol_r = torch.tensor(1.0 / np.maximum(c_data["vol20"][:, rebal_ts_np], 1e-4), dtype=torch.float32, device=dev)
+        oto_slice = torch.tensor(c_data["oto_rets"][:, start_idx:end_idx], dtype=torch.float32, device=dev)
+        rebal_ts_t = torch.tensor(rebal_ts_np, dtype=torch.long, device=dev)
+        rebal_ks_t = torch.tensor(rebal_arr, dtype=torch.long, device=dev)
+        lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
+        ys, ye = precompute_year_bounds(c_data["years_arr"][start_idx:end_idx], dev)
+        risky_t = torch.tensor(risky_idxs, dtype=torch.long, device=dev)
+        harbor_py = [bond_idx if bool(x) else cash_idx for x in c_data["bond_ok_arr"][rebal_ts_np]]
+        gc = (trad_r, risky_ok_r, harbor_py, qdii_blk_r, inv_vol_r, oto_slice, rebal_ts_t, rebal_ks_t, lengths_t, ys, ye, risky_t)
+        g_cache[g_key] = gc
+
+    trad_r, risky_ok_r, harbor_py, qdii_blk_r, inv_vol_r, oto_slice, rebal_ts_t, rebal_ks_t, lengths_t, ys, ye, risky_t = gc
+    r_cnt = int(rebal_ts_t.numel())
+
+    active_risky_mask = torch.zeros(n_codes, dtype=torch.bool, device=dev)
+    active_risky_mask[risky_t] = True
+    if use_dropout and dropout_count > 0 and rng is not None:
+        pool = [i for i in risky_idxs if codes[i] != panel["cfg"]["harbor_bond_code"]]
+        picked = rng.choice(pool, size=min(dropout_count, len(pool) - 3), replace=False)
+        for pi in picked:
+            active_risky_mask[int(pi)] = False
+
+    valid_r = trad_r & active_risky_mask.unsqueeze(1)  # [N, R]
+    scores_r = torch.nan_to_num(scores_b.index_select(2, rebal_ts_t).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    sc_masked = torch.where(valid_r.unsqueeze(0), scores_r, torch.full_like(scores_r, -1e9))
+
+    # One batched sort across all [U, N, R] rebalance dates
+    sorted_idx = torch.argsort(sc_masked, dim=1, descending=True, stable=True)  # [U, N, R]
+    pos_vals = torch.arange(1, n_codes + 1, dtype=torch.long, device=dev).view(1, n_codes, 1).expand(u, n_codes, r_cnt)
+    rank_pos = torch.empty((u, n_codes, r_cnt), dtype=torch.long, device=dev)
+    rank_pos.scatter_(1, sorted_idx, pos_vals)
+
+    prev_w = torch.zeros((u, n_codes), dtype=torch.float32, device=dev)
+    prev_w[:, cash_idx] = 1.0
+    held = torch.zeros((u, n_codes), dtype=torch.bool, device=dev)
+    w_period = torch.zeros((u, r_cnt, n_codes), dtype=torch.float32, device=dev)
+    tx_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    to_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    hold_days = torch.zeros((u, n_codes), dtype=torch.float32, device=dev)
+    lengths_f = lengths_t.to(torch.float32)
     slot_w = 1.0 / max(top_k, 1)
 
-    for j, k in enumerate(rebal_ks):
-        t = start_idx + k
-        pairs = [(float(score_mat[i, t]), i) for i in active_risky if tradable[i, t]]
-        pairs.sort(reverse=True)
-        rank_pos = {i: r + 1 for r, (_, i) in enumerate(pairs)}
-        kept = [i for i in held if i in rank_pos and rank_pos[i] <= buffer_rank]
-        chosen = kept[:top_k]
-        for _, i in pairs:
-            if len(chosen) >= top_k:
-                break
-            if i in chosen:
-                continue
-            if qdii_flags[i] and i not in held and prem[i, t] > max_prem_lim:
-                continue
-            chosen.append(i)
-        new_w = w_period[j]
-        new_held = set()
-        for i in chosen:
-            if use_shield and not risky_ok_mat[i, t]:
-                continue
-            new_w[i] = slot_w
-            new_held.add(i)
-        rem = max(0.0, 1.0 - float(new_w.sum()))
-        if rem > 1e-6:
-            new_w[bond_idx if bond_ok_arr[t] else cash_idx] += rem
-        held = new_held
+    for j in range(r_cnt):
+        vj = valid_r[:, j].unsqueeze(0)
+        kept = held & (rank_pos[:, :, j] <= buffer_rank) & vj
+        slots_rem = (top_k - kept.sum(dim=1)).clamp(min=0)
+        allow_entry = (~qdii_blk_r[:, j].unsqueeze(0)) | held
+        cand_ok = (~kept) & vj & allow_entry
+        s_idx_j = sorted_idx[:, :, j]
+        cand_s = torch.gather(cand_ok, 1, s_idx_j)
+        pick_s = cand_s & (torch.cumsum(cand_s.to(torch.long), dim=1) <= slots_rem.unsqueeze(1))
+        pick_orig = torch.zeros_like(kept)
+        pick_orig.scatter_(1, s_idx_j, pick_s)
+        chosen = kept | pick_orig
 
-        dw_abs = float(np.abs(new_w - prev_w).sum())
-        tos[k] = dw_abs * 0.5
-        tx_costs[k] = dw_abs * one_way_cost
-        hold_days += (new_w > 0.10).astype(np.int32) * int(lengths[j])
+        active = (chosen & risky_ok_r[:, j].unsqueeze(0)) if use_shield else chosen
+        act_f = active.to(torch.float32)
+        if weighting == "inv_vol":
+            iv = act_f * inv_vol_r[:, j].unsqueeze(0)
+            iv_sum = iv.sum(dim=1, keepdim=True).clamp(min=1e-9)
+            risky_budget = act_f.sum(dim=1, keepdim=True) * slot_w
+            new_w = iv / iv_sum * risky_budget
+        else:
+            new_w = act_f * slot_w
+
+        rem = (1.0 - new_w.sum(dim=1)).clamp(min=0.0)
+        harbor_col = harbor_py[j]
+        new_w[:, harbor_col] = new_w[:, harbor_col] + rem
+
+        held = active
+        dw = (new_w - prev_w).abs().sum(dim=1)
+        to_r[:, j] = dw * 0.5
+        tx_r[:, j] = dw * one_way_cost
+        w_period[:, j, :] = new_w
+        hold_days = hold_days + (new_w > 0.10).to(torch.float32) * lengths_f[j]
         prev_w = new_w
 
-    w_daily = np.repeat(w_period, lengths, axis=0)
-    gross_rets = np.einsum("kn,nk->k", w_daily, oto_rets[:, start_idx:end_idx])
-    nav_arr = np.cumprod(1.0 + gross_rets - tx_costs)
+    w_daily = torch.repeat_interleave(w_period, lengths_t, dim=1)  # [U, n_days, N]
+    gross_rets = (w_daily * oto_slice.transpose(0, 1).unsqueeze(0)).sum(dim=2)  # [U, n_days]
+    tx_daily = torch.zeros((u, n_days), dtype=torch.float32, device=dev)
+    tx_daily.scatter_(1, rebal_ks_t.unsqueeze(0).expand(u, r_cnt), tx_r)
+    nav_arr = torch.cumprod((1.0 + gross_rets - tx_daily).clamp(min=1e-4), dim=1)
+    mean_to = to_r.sum(dim=1) / max(n_days, 1)
+    dom = hold_days.index_select(1, risky_t).max(dim=1).values / max(n_days, 1)
 
-    dom = float(np.max(hold_days[risky_idxs]) / max(n_days, 1))
-    return fast_yearly_score(nav_arr, years_arr, tos, dominance_ratio=dom, dominance_limit=dominance_limit, to_limit=10.0, to_coef=0.10, dom_coef=6.0)
+    return fast_yearly_score_batch_tensor(
+        nav_arr, ys, ye, mean_to, dom,
+        dominance_limit=dominance_limit, to_limit=10.0, to_coef=0.10, dom_coef=6.0,
+    )

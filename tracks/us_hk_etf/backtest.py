@@ -5,8 +5,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
 
-from core_platform.core_utils.metrics import compute_metrics, fast_yearly_score
+from core_platform.core_utils.metrics import (
+    compute_metrics,
+    fast_yearly_score_batch_tensor,
+    precompute_year_bounds,
+)
 
 
 def _prepare_us_cache(panel: dict[str, Any]) -> dict[str, Any]:
@@ -34,7 +39,9 @@ def _prepare_us_cache(panel: dict[str, Any]) -> dict[str, Any]:
             yy = float(np.sum(yc * yc)) + 1e-9
             slope20[i, t] = (xy / xx) * ((xy * xy) / (xx * yy)) * 20.0
     years = np.array([int(d[:4]) for d in panel["dates"]], dtype=np.int32)
-    cache = {"ret_oo": ret_oo, "hc": hc, "ma60": ma60, "vol20": vol20, "slope20": slope20, "years": years}
+    iso_cal = pd.to_datetime(panel["dates"]).isocalendar()
+    iso_weeks = (iso_cal.year.values.astype(np.int32) * 100 + iso_cal.week.values.astype(np.int32))
+    cache = {"ret_oo": ret_oo, "hc": hc, "ma60": ma60, "vol20": vol20, "slope20": slope20, "years": years, "iso_weeks": iso_weeks}
     panel["_cache"] = cache
     return cache
 
@@ -159,9 +166,8 @@ def simulate_us_rotation(
         tot_after = float(wa.sum() + ca)
         cur_w = wa / tot_after if tot_after > 1e-9 else cur_w
 
-        # Step B: REBALANCE AT open[t] using sig_t = t - 1 close
-        iso = pd.Timestamp(dates[t]).isocalendar()
-        dt_w = int(iso[0]) * 100 + int(iso[1])
+        # Step B: REBALANCE AT open[t] using sig_t = t - 1 close (precomputed iso_weeks!)
+        dt_w = int(cache["iso_weeks"][t])
         is_new_week = (dt_w != last_wk)
         if is_new_week:
             last_wk = dt_w
@@ -202,9 +208,141 @@ def simulate_us_rotation(
     return {"nav": nav_s, "turnovers": to_s, "metrics": m, "trades": trades, "dominance_ratio": dom}
 
 
-def fast_score_us(score_mat: np.ndarray, panel: dict[str, Any], tr_s: int, tr_e: int) -> float:
-    sim = simulate_us_rotation(score_mat, panel, tr_s, tr_e, rebalance_freq="weekly")
-    return fast_yearly_score(sim["nav"].values, _prepare_us_cache(panel)["years"][tr_s : tr_e + 1], sim["turnovers"].values, sim["dominance_ratio"], dominance_limit=0.80, to_limit=10.0, to_coef=0.10, rf_annual=0.03)
+def batch_score_us_tensor(
+    scores_b: torch.Tensor,
+    panel: dict[str, Any],
+    tr_s: int,
+    tr_e: int,
+    top_k: int = 2,
+    buffer_rank: int = 3,
+    rebalance_freq: str = "weekly",
+    weighting: str = "equal",
+) -> torch.Tensor:
+    """Pure-PyTorch batched GPU US/Overseas ETF scorer ([U, N, T] -> [U], zero syncs!)."""
+    u = scores_b.shape[0]
+    dev = scores_b.device
+    if u == 0:
+        return torch.empty(0, device=dev, dtype=torch.float32)
+    n_days = tr_e - tr_s + 1
+    if n_days < 15:
+        return torch.full((u,), -5.0, device=dev, dtype=torch.float32)
+
+    cache = _prepare_us_cache(panel)
+    cfg = panel["cfg"]
+    rules = cfg["rules"]
+    codes = panel["codes"]
+    risky_idxs = [codes.index(c) for c in cfg["risky_codes"]]
+    cash_idx = codes.index(cfg["harbor_cash_code"])
+    vix_thr = float(rules["vix_panic_threshold"])
+    cost = float(rules["buy_fee_rate"]) + float(rules["slippage_rate"])
+    n = len(codes)
+
+    g_cache = panel.setdefault("_gpu_cache", {})
+    g_key = ("5a", str(dev), int(tr_s), int(tr_e), rebalance_freq)
+    gc = g_cache.get(g_key)
+    if gc is None:
+        iso_weeks = cache["iso_weeks"]
+        rebal_ks: list[int] = []
+        last_wk = -1
+        wk_cnt = 0
+        for k in range(1, n_days):
+            t = tr_s + k
+            wk = int(iso_weeks[t])
+            is_nw = (wk != last_wk)
+            if is_nw:
+                last_wk = wk
+                wk_cnt += 1
+            if k == 1 or rebalance_freq == "daily":
+                do_r = True
+            elif rebalance_freq == "biweekly":
+                do_r = is_nw and (wk_cnt % 2 == 1)
+            else:
+                do_r = is_nw
+            if do_r:
+                rebal_ks.append(k)
+        rebal_ends = rebal_ks[1:] + [n_days]
+        lengths_np = np.array([e - s for s, e in zip(rebal_ks, rebal_ends)], dtype=np.int64)
+        sig_ts_np = np.array([tr_s + k - 1 for k in rebal_ks], dtype=np.int64)
+
+        hc_sub = cache["hc"][:, sig_ts_np]
+        ma60_sub = cache["ma60"][:, sig_ts_np]
+        ma60_ok_r = torch.tensor(~(np.isfinite(ma60_sub) & (hc_sub < ma60_sub)), dtype=torch.bool, device=dev)
+        inv_vol_r = torch.tensor(1.0 / np.maximum(cache["vol20"][:, sig_ts_np], 0.05), dtype=torch.float32, device=dev)
+        vix_gross_py = [0.50 if float(panel["vix"][st]) > vix_thr else 1.0 for st in sig_ts_np]
+        ret_oo_rest = torch.tensor(cache["ret_oo"][:, tr_s + 1 : tr_e + 1], dtype=torch.float32, device=dev)
+        sig_ts_t = torch.tensor(sig_ts_np, dtype=torch.long, device=dev)
+        rebal_ks_t = torch.tensor(rebal_ks, dtype=torch.long, device=dev)
+        lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
+        ys, ye = precompute_year_bounds(cache["years"][tr_s : tr_e + 1], dev)
+        risky_t = torch.tensor(risky_idxs, dtype=torch.long, device=dev)
+        gc = (ma60_ok_r, inv_vol_r, vix_gross_py, ret_oo_rest, sig_ts_t, rebal_ks_t, lengths_t, ys, ye, risky_t)
+        g_cache[g_key] = gc
+
+    ma60_ok_r, inv_vol_r, vix_gross_py, ret_oo_rest, sig_ts_t, rebal_ks_t, lengths_t, ys, ye, risky_t = gc
+    r_cnt = int(sig_ts_t.numel())
+    lengths_f = lengths_t.to(torch.float32)
+
+    risky_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+    risky_mask[risky_t] = True
+    scores_r = torch.nan_to_num(scores_b.index_select(2, sig_ts_t).to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    sc_masked = torch.where(risky_mask.view(1, n, 1), scores_r, torch.full_like(scores_r, -1e9))
+
+    sorted_idx = torch.argsort(sc_masked, dim=1, descending=True, stable=True)
+    pos_vals = torch.arange(1, n + 1, dtype=torch.long, device=dev).view(1, n, 1).expand(u, n, r_cnt)
+    rank_pos = torch.empty((u, n, r_cnt), dtype=torch.long, device=dev)
+    rank_pos.scatter_(1, sorted_idx, pos_vals)
+
+    prev_w = torch.zeros((u, n), dtype=torch.float32, device=dev)
+    held = torch.zeros((u, n), dtype=torch.bool, device=dev)
+    w_seg = torch.zeros((u, r_cnt, n), dtype=torch.float32, device=dev)
+    fee_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    to_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    hold_cnt = torch.zeros((u, n), dtype=torch.float32, device=dev)
+
+    for r in range(r_cnt):
+        kept = held & (rank_pos[:, :, r] <= buffer_rank) & risky_mask.unsqueeze(0)
+        slots_rem = (top_k - kept.sum(dim=1)).clamp(min=0)
+        cand_ok = (~kept) & risky_mask.unsqueeze(0)
+        s_idx_j = sorted_idx[:, :, r]
+        cand_s = torch.gather(cand_ok, 1, s_idx_j)
+        pick_s = cand_s & (torch.cumsum(cand_s.to(torch.long), dim=1) <= slots_rem.unsqueeze(1))
+        pick_orig = torch.zeros_like(kept)
+        pick_orig.scatter_(1, s_idx_j, pick_s)
+        chosen = kept | pick_orig
+
+        ch_f = chosen.to(torch.float32)
+        if weighting == "inv_vol":
+            w_raw = ch_f * inv_vol_r[:, r].unsqueeze(0)
+        else:
+            w_raw = ch_f
+        w_norm = w_raw / w_raw.sum(dim=1, keepdim=True).clamp(min=1e-9)
+        gross = vix_gross_py[r]
+        ok_r = ma60_ok_r[:, r].unsqueeze(0).to(torch.float32)
+        new_w = w_norm * gross * ok_r
+        new_w[:, cash_idx] = (1.0 - new_w.sum(dim=1)).clamp(min=0.0)
+
+        held = chosen & (new_w > 0.05) & risky_mask.unsqueeze(0)
+        dw = (new_w - prev_w).abs().sum(dim=1)
+        to_r[:, r] = dw * 0.5
+        fee_r[:, r] = dw * cost
+        w_seg[:, r, :] = new_w
+        hold_cnt = hold_cnt + new_w * lengths_f[r]
+        prev_w = new_w
+
+    w_daily_rest = torch.repeat_interleave(w_seg, lengths_t, dim=1)  # [U, n_days-1, N]
+    cash_daily = (1.0 - w_daily_rest.sum(dim=2)).clamp(min=0.0)
+    step_ret = (w_daily_rest * ret_oo_rest.transpose(0, 1).unsqueeze(0)).sum(dim=2) + cash_daily * ret_oo_rest[cash_idx].unsqueeze(0)
+    fee_daily = torch.zeros((u, n_days), dtype=torch.float32, device=dev)
+    fee_daily.scatter_(1, rebal_ks_t.unsqueeze(0).expand(u, r_cnt), fee_r)
+    nav_rest = torch.cumprod((1.0 + step_ret - fee_daily[:, 1:]).clamp(min=0.05), dim=1)
+    nav_arr = torch.cat([torch.ones((u, 1), dtype=torch.float32, device=dev), nav_rest], dim=1)
+    mean_to = to_r.sum(dim=1) / max(n_days, 1)
+    dom = hold_cnt.max(dim=1).values / hold_cnt.sum(dim=1).clamp(min=1e-9)
+
+    return fast_yearly_score_batch_tensor(
+        nav_arr, ys, ye, mean_to, dom,
+        dominance_limit=0.80, to_limit=10.0, to_coef=0.10, rf_annual=0.03,
+    )
 
 
 def _run_drift_bh(ret_oo: np.ndarray, init_w: np.ndarray, start_idx: int, end_idx: int) -> np.ndarray:

@@ -1,12 +1,16 @@
-"""Unified GPU-accelerated REINFORCE + LoRD trainer base & 6-file traceable bundle writer.
+"""Colab CUDA GPU-only fused multi-seed REINFORCE + LoRD trainer base & 6-file traceable bundle writer.
 
-Consolidates duplicated neural search, device management (CPU / CUDA GPU), seeding,
-and traceable artifact output across all 9 specialist tracks while keeping every
-track's custom factors, operators, backtester, and trading rules 100% independent.
+Policy (hard requirement):
+  - All neural formula search & model training MUST run on a Google Colab CUDA GPU.
+  - Local CPU training code paths and automatic CPU fallbacks have been completely removed.
+  - Trains all `P` seeds simultaneously in ONE fused batched Transformer + DAG-cached RPN VM
+    + batched pure-PyTorch GPU scorer pass to saturate Colab T4 / L4 / A100 GPUs.
 """
 from __future__ import annotations
 
 import json
+import math
+import os
 import random
 from datetime import datetime
 from pathlib import Path
@@ -18,38 +22,123 @@ import torch
 from torch.distributions import Categorical
 
 from core_platform.core_utils.neural_blocks import (
-    AlphaGPTGenerator,
-    NewtonSchulzLowRankDecay,
-    StableRankMonitor,
+    BatchedAlphaGPTGenerator,
+    BatchedNewtonSchulzLowRankDecay,
+    BatchedStableRankMonitor,
 )
 from core_platform.core_utils.vm_core import FormulaVocab, RPNActionMasker, RPNStackVM, strip_eos
 from core_platform.paths import MODELS_DIR, RUNS_DIR
 from core_platform.report_builder import build_offline_report_html
 
 
-def resolve_device(device: str | torch.device = "auto") -> torch.device:
-    """Resolve training device ('auto' -> CUDA GPU when available, else CPU)."""
+class ColabGpuRequiredError(RuntimeError):
+    """Raised whenever training is attempted without a Google Colab / CUDA GPU."""
+
+
+_COLAB_MSG = (
+    "本项目已禁用本地 CPU 训练，所有训练必须在 Google Colab CUDA GPU 上执行。\n"
+    "请按以下 3 步运行：\n"
+    "  1) 本地打包数据：python -m core_platform.cli pack-colab\n"
+    "  2) 打开 colab/train_on_colab_gpu.ipynb（选择 T4 / L4 / A100 GPU）全部运行\n"
+    "  3) 本地一键导入结果：python -m core_platform.cli import-colab outputs/colab/outputs_colab_results.zip"
+)
+
+
+def configure_cuda_performance() -> None:
+    """Enable TF32 tensor cores and high-throughput cuDNN/matmul settings on CUDA GPUs."""
+    if not torch.cuda.is_available():
+        return
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = True
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high")
+
+
+def require_cuda_device(device: str | torch.device = "cuda") -> torch.device:
+    """Strictly validate CUDA GPU availability and reject 'cpu' / 'auto' / missing CUDA."""
     if isinstance(device, torch.device):
-        return device
-    req = str(device or "auto").strip().lower()
-    if req in ("auto", "gpu"):
-        return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    if req.startswith("cuda"):
-        if torch.cuda.is_available():
-            return torch.device(req)
-        print(f"[Device] Requested '{req}' but CUDA is unavailable; falling back to CPU.")
-        return torch.device("cpu")
-    return torch.device("cpu")
+        if device.type != "cuda":
+            raise ColabGpuRequiredError(f"拒绝使用非 CUDA 设备 '{device}'。\n{_COLAB_MSG}")
+        req = str(device)
+    else:
+        req = str(device or "").strip().lower()
+        if not req.startswith("cuda"):
+            raise ColabGpuRequiredError(f"拒绝使用训练设备 '{device}'（仅允许 'cuda' 或 'cuda:<idx>'）。\n{_COLAB_MSG}")
+    if not torch.cuda.is_available():
+        raise ColabGpuRequiredError(f"当前环境未检测到可用 CUDA GPU（请求设备='{req}'）。\n{_COLAB_MSG}")
+    dev = torch.device(req)
+    configure_cuda_performance()
+    return dev
 
 
 def describe_device(dev: torch.device) -> str:
-    """Human-readable device tag recorded in run_meta.json."""
-    if dev.type == "cuda" and torch.cuda.is_available():
-        idx = dev.index if dev.index is not None else torch.cuda.current_device()
-        props = torch.cuda.get_device_properties(idx)
-        vram_gb = props.total_memory / (1024 ** 3)
-        return f"cuda:{idx} ({props.name}, {vram_gb:.1f}GB)"
-    return f"cpu ({torch.get_num_threads()} threads)"
+    """Human-readable CUDA GPU device tag recorded in run_meta.json."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        raise ColabGpuRequiredError(f"无法描述非 CUDA 训练设备 '{dev}'。\n{_COLAB_MSG}")
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(idx)
+    vram_gb = props.total_memory / (1024 ** 3)
+    return f"cuda:{idx} ({props.name}, {vram_gb:.1f}GB)"
+
+
+def _read_host_ram_gb() -> float:
+    """Best-effort host RAM detection (Linux /proc/meminfo on Colab, fallback 12.0 GB)."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = float(line.split()[1])
+                    return kb / (1024.0 * 1024.0)
+        except Exception:
+            pass
+    return 12.0
+
+
+def get_gpu_runtime_profile(
+    dev: torch.device,
+    active_workers: int | None = None,
+) -> dict[str, Any]:
+    """Auto-tune parallel track concurrency, batch size per seed, cache cap & bf16 AMP for Colab GPUs."""
+    dev = require_cuda_device(dev)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(idx)
+    vram_gb = props.total_memory / (1024 ** 3)
+    sm_count = int(getattr(props, "multi_processor_count", 0))
+    cpu_count = int(os.cpu_count() or 2)
+    ram_gb = _read_host_ram_gb()
+
+    rec_parallel = min(9, max(1, int(vram_gb // 2.2)), max(1, int(ram_gb // 2.4)))
+    if active_workers is None:
+        workers = max(1, int(os.environ.get("NEWALPHAGPT_GPU_WORKERS", "1") or "1"))
+    else:
+        workers = max(1, int(active_workers))
+
+    if workers <= 2:
+        bs_per_seed = 512 if vram_gb >= 20.0 else 384
+        cache_max = 2048 if vram_gb >= 20.0 else 768
+    elif workers <= 5:
+        bs_per_seed = 384 if vram_gb >= 20.0 else 256
+        cache_max = 1024 if vram_gb >= 20.0 else 384
+    else:
+        bs_per_seed = 384 if vram_gb >= 35.0 else 256
+        cache_max = 1024 if vram_gb >= 35.0 else 512
+
+    use_bf16 = bool(hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
+    return {
+        "device": describe_device(dev),
+        "vram_gb": round(vram_gb, 2),
+        "sm_count": sm_count,
+        "cpu_count": cpu_count,
+        "host_ram_gb": round(ram_gb, 2),
+        "active_workers": workers,
+        "recommended_parallel_tracks": rec_parallel,
+        "batch_size_per_seed": bs_per_seed,
+        "subexpr_cache_max": cache_max,
+        "use_bf16": use_bf16,
+    }
 
 
 def date_idx(dates: list[str], target: str, is_end: bool = False) -> int:
@@ -62,7 +151,7 @@ def date_idx(dates: list[str], target: str, is_end: bool = False) -> int:
 
 
 def seed_everything(seed: int) -> np.random.Generator:
-    """Deterministically seed Python, NumPy, and PyTorch (CPU + CUDA)."""
+    """Deterministically seed Python, NumPy, and PyTorch (CUDA + host RNG)."""
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -71,7 +160,34 @@ def seed_everything(seed: int) -> np.random.Generator:
     return np.random.default_rng(seed)
 
 
-def train_rl_arch(
+def _has_signal_variance_batch(
+    mats: torch.Tensor,
+    mask_slice: torch.Tensor,
+    tr_s: int,
+    tr_e: int,
+    is_1d: bool,
+    min_cs_std: float,
+) -> torch.Tensor:
+    """Pure-GPU batched signal variance filter returning bool tensor [U] with zero host syncs."""
+    u = mats.shape[0]
+    if u == 0:
+        return torch.empty(0, dtype=torch.bool, device=mats.device)
+    if is_1d:
+        return mats[:, 0, tr_s:tr_e].std(dim=1) >= min_cs_std
+    sub = mats[:, :, tr_s:tr_e]  # [U, N, L]
+    m_f = mask_slice.to(sub.dtype).unsqueeze(0)  # [1, N, L]
+    cnt = m_f.sum(dim=1, keepdim=True)  # [1, 1, L]
+    valid_col = cnt.squeeze(0).squeeze(0) >= 2.0  # [L]
+    if not bool(valid_col.any().item()):
+        return sub.reshape(u, -1).std(dim=1) >= min_cs_std
+    cnt_s = cnt.clamp(min=1.0)
+    mean = (sub * m_f).sum(dim=1, keepdim=True) / cnt_s
+    var = (((sub - mean) * m_f) ** 2).sum(dim=1, keepdim=True) / cnt_s
+    cs_std = torch.sqrt(var.squeeze(1).clamp(min=0.0))[:, valid_col].mean(dim=1)
+    return cs_std >= min_cs_std
+
+
+def train_rl_population_gpu(
     *,
     track_tag: str,
     arch: str,
@@ -81,40 +197,49 @@ def train_rl_arch(
     tr_s: int,
     tr_e: int,
     tcfg: dict[str, Any],
-    seed: int,
+    seeds: list[int],
     steps: int,
-    score_fn: Callable[[np.ndarray, np.random.Generator, bool], float] | None = None,
-    tensor_score_fn: Callable[[torch.Tensor], float] | None = None,
-    device: str | torch.device = "auto",
+    batch_tensor_score_fn: Callable[[torch.Tensor, bool, np.random.Generator], torch.Tensor],
+    device: str | torch.device = "cuda",
     is_1d: bool = False,
     dropout_prob: float = 0.0,
-    top_n: int = 45,
+    top_n: int = 40,
     log_every: int = 15,
     metric_label: str = "best",
     track_ranks: bool = False,
-    allow_eos: bool = False,
+    allow_eos: bool = True,
     min_len: int = 2,
-    length_penalty: float = 0.0,
+    length_penalty: float = 0.03,
     min_cs_std: float = 1e-4,
-) -> tuple[list[tuple[float, list[int]]], dict[str, Any]]:
-    """Run REINFORCE + optional LoRD formula search on CPU or CUDA GPU.
+    subexpr_cache: dict[tuple, torch.Tensor] | None = None,
+) -> tuple[list[list[tuple[float, list[int]]]], list[dict[str, Any]]]:
+    """Fused multi-seed REINFORCE + LoRD formula search running strictly on CUDA GPU.
 
-    Either `tensor_score_fn` (zero-copy on-device PyTorch scorer, fastest on GPU)
-    or `score_fn` (NumPy stateful backtest scorer) must be supplied.
+    Trains all `P = len(seeds)` independent policies simultaneously in one batched Transformer
+    forward/backward pass, deduplicates formulas across the entire `[P, B]` population, executes
+    all unique formulas via DAG-cached `vm.execute_batch`, and scores them in ONE GPU tensor call.
+    Per-seed `hall_of_fame[p]` stays strictly isolated to formulas sampled by policy `p`.
     """
-    if score_fn is None and tensor_score_fn is None:
-        raise ValueError("Either score_fn or tensor_score_fn must be provided")
+    dev = require_cuda_device(device)
+    profile = get_gpu_runtime_profile(dev)
+    seed_list = [int(s) for s in seeds]
+    if not seed_list:
+        raise ValueError("seeds must be non-empty")
 
-    rng = seed_everything(seed)
-    dev = resolve_device(device)
+    p_cnt = len(seed_list)
+    rng = seed_everything(seed_list[0])
     f_len = int(tcfg["formula_len"])
-    bs = int(tcfg["batch_size"])
+    bs = max(int(tcfg.get("batch_size", 128)), int(profile["batch_size_per_seed"]))
+    cache_max = int(profile["subexpr_cache_max"])
+    use_bf16 = bool(profile["use_bf16"])
 
-    feat_dev = feat_t.to(dev, non_blocking=(dev.type == "cuda"))
-    mask_dev = mask_t.to(dev, non_blocking=(dev.type == "cuda"))
+    feat_dev = feat_t.to(dev, non_blocking=True)
+    mask_dev = mask_t.to(dev, non_blocking=True)
+    mask_slice = mask_dev[:, tr_s:tr_e]
 
     act_vocab_size = vocab.size + 1 if allow_eos else vocab.size
-    model = AlphaGPTGenerator(
+    model = BatchedAlphaGPTGenerator(
+        n_policies=p_cnt,
         vocab_size=act_vocab_size,
         max_len=f_len,
         d_model=64,
@@ -124,48 +249,30 @@ def train_rl_arch(
         arch=arch,
         num_loops=2 if arch == "looped" else 1,
         dropout=0.1,
+        seeds=seed_list,
     ).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=float(tcfg["lr"]))
     lord = (
-        NewtonSchulzLowRankDecay(model.named_parameters(), decay_rate=float(tcfg["lord_decay"]))
+        BatchedNewtonSchulzLowRankDecay(model.named_parameters(), decay_rate=float(tcfg["lord_decay"]))
         if arch == "looped"
         else None
     )
-    rank_mon = StableRankMonitor(model) if track_ranks else None
+    rank_mon = BatchedStableRankMonitor(model) if track_ranks else None
     masker = RPNActionMasker(vocab, max_len=f_len, device=dev, allow_eos=allow_eos, min_len=min_len)
     vm = RPNStackVM(vocab)
 
     seen_cache: dict[tuple[int, ...], float] = {}
-    hall_of_fame: dict[tuple[int, ...], float] = {}
+    halls: list[dict[tuple[int, ...], float]] = [{} for _ in range(p_cnt)]
     ranks_hist: list[float] = []
     ent_coef = float(tcfg["entropy_coef"])
-    mask_slice = mask_dev[:, tr_s:tr_e]
-
-    def _has_signal_variance(mat: torch.Tensor) -> bool:
-        if is_1d:
-            return float(mat[0, tr_s:tr_e].std().item()) >= min_cs_std
-        sub = mat[:, tr_s:tr_e]
-        m_f = mask_slice.to(sub.dtype)
-        cnt = m_f.sum(dim=0, keepdim=True)
-        valid_col = (cnt.squeeze(0) >= 2.0)
-        if not bool(valid_col.any().item()):
-            return float(sub.std().item()) >= min_cs_std
-        cnt_s = cnt.clamp(min=1.0)
-        mean = (sub * m_f).sum(dim=0, keepdim=True) / cnt_s
-        var = (((sub - mean) * m_f) ** 2).sum(dim=0, keepdim=True) / cnt_s
-        cs_std = torch.sqrt(var.squeeze(0).clamp(min=0.0))[valid_col].mean()
-        return float(cs_std.item()) >= min_cs_std
-
-    def _eval_mat(mat: torch.Tensor, use_drp: bool) -> float:
-        if tensor_score_fn is not None:
-            return float(tensor_score_fn(mat))
-        arr = mat[0].detach().cpu().numpy() if is_1d else mat.detach().cpu().numpy()
-        return float(score_fn(arr, rng, use_drp))  # type: ignore[misc]
+    grad_clip = float(math.sqrt(max(p_cnt, 1)))
+    total_samples = p_cnt * bs
+    dev_str = describe_device(dev)
 
     for step in range(steps):
-        stack_h = torch.zeros(bs, dtype=torch.long, device=dev)
-        finished = torch.zeros(bs, dtype=torch.bool, device=dev)
-        inp = torch.full((bs, 1), model.bos_token_id, dtype=torch.long, device=dev)
+        stack_h = torch.zeros(total_samples, dtype=torch.long, device=dev)
+        finished = torch.zeros(total_samples, dtype=torch.bool, device=dev)
+        inp = torch.full((p_cnt, bs, 1), model.bos_token_id, dtype=torch.long, device=dev)
         log_probs: list[torch.Tensor] = []
         entropies: list[torch.Tensor] = []
         active_masks: list[torch.Tensor] = []
@@ -173,98 +280,178 @@ def train_rl_arch(
 
         for s in range(f_len):
             active_now = ~finished
-            logits = model(inp)
-            mask = masker.build_mask(stack_h, s, finished=finished) if allow_eos else masker.build_mask(stack_h, s)
-            dist = Categorical(logits=logits + mask)
+            if use_bf16:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    logits_pb = model(inp)
+            else:
+                logits_pb = model(inp)
+            logits_flat = logits_pb.reshape(total_samples, act_vocab_size)
+            mask = (
+                masker.build_mask(stack_h, s, finished=finished)
+                if allow_eos
+                else masker.build_mask(stack_h, s)
+            )
+            dist = Categorical(logits=logits_flat + mask)
             act = dist.sample()
             log_probs.append(dist.log_prob(act))
             entropies.append(dist.entropy())
             active_masks.append(active_now)
             tokens_seq.append(act)
-            inp = torch.cat([inp, act.unsqueeze(1)], dim=1)
+            inp = torch.cat([inp, act.view(p_cnt, bs, 1)], dim=2)
             stack_h = masker.update_heights(stack_h, act)
             if allow_eos:
                 finished = finished | (act == masker.eos_token_id)
 
+        # Single host transfer of sampled token IDs per step
         seqs_cpu = torch.stack(tokens_seq, dim=1).detach().cpu().tolist()
-        rewards_list = [0.0] * bs
-
         unique_map: dict[tuple[int, ...], list[int]] = {}
-        for i, seq in enumerate(seqs_cpu):
+        policy_keys: list[set[tuple[int, ...]]] = [set() for _ in range(p_cnt)]
+        for flat_i, seq in enumerate(seqs_cpu):
             clean = strip_eos(seq, vocab) if allow_eos else [int(x) for x in seq]
             key = tuple(clean)
-            unique_map.setdefault(key, []).append(i)
+            unique_map.setdefault(key, []).append(flat_i)
+            policy_keys[flat_i // bs].add(key)
 
         use_dropout = (dropout_prob > 0.0) and (rng.random() < dropout_prob)
-        for key, idxs in unique_map.items():
-            if not key:
-                r_val = -5.0
-            elif not use_dropout and key in seen_cache:
-                r_val = seen_cache[key]
-            else:
-                mat = vm.execute(list(key), feat_dev, tradable_mask=mask_dev)
-                if mat is None or not _has_signal_variance(mat):
-                    r_val = -5.0
-                else:
-                    r_val = _eval_mat(mat, use_dropout)
-                    if length_penalty > 0.0 and r_val > -4.5:
-                        r_val -= length_penalty * max(0, len(key) - min_len)
-                if not use_dropout:
-                    seen_cache[key] = r_val
-                    if r_val > hall_of_fame.get(key, -1e9):
-                        hall_of_fame[key] = r_val
-                elif mat is not None and key not in seen_cache and r_val > -1.0:
-                    # Do NOT discard strong formulas discovered on dropout steps!
-                    clean_r = _eval_mat(mat, False)
-                    if length_penalty > 0.0 and clean_r > -4.5:
-                        clean_r -= length_penalty * max(0, len(key) - min_len)
-                    seen_cache[key] = clean_r
-                    if clean_r > hall_of_fame.get(key, -1e9):
-                        hall_of_fame[key] = clean_r
-            for idx_b in idxs:
-                rewards_list[idx_b] = r_val
+        unique_rewards: dict[tuple[int, ...], float] = {}
+        to_eval_keys: list[tuple[int, ...]] = []
+        to_eval_seqs: list[list[int]] = []
 
-        rewards = torch.tensor(rewards_list, dtype=torch.float32, device=dev)
-        adv = (rewards - rewards.mean()) / (rewards.std() + 1e-5)
+        for key in unique_map:
+            if not key:
+                unique_rewards[key] = -5.0
+            elif not use_dropout and key in seen_cache:
+                unique_rewards[key] = seen_cache[key]
+            else:
+                to_eval_keys.append(key)
+                to_eval_seqs.append(list(key))
+
+        if to_eval_seqs:
+            mats, valid_idxs = vm.execute_batch(
+                to_eval_seqs,
+                feat_dev,
+                tradable_mask=mask_dev,
+                subexpr_cache=subexpr_cache,
+                max_cache_size=cache_max,
+            )
+            eval_r_map: dict[int, float] = {}
+            drop_recheck_pos: list[int] = []
+            drop_recheck_idx: list[int] = []
+
+            if mats.shape[0] > 0:
+                var_ok = _has_signal_variance_batch(mats, mask_slice, tr_s, tr_e, is_1d, min_cs_std)
+                ok_pos = torch.nonzero(var_ok, as_tuple=False).squeeze(1)
+                if ok_pos.numel() > 0:
+                    mats_ok = mats.index_select(0, ok_pos)
+                    raw_scores = batch_tensor_score_fn(mats_ok, use_dropout, rng).to(torch.float32)
+                    if length_penalty > 0.0:
+                        ok_pos_cpu = ok_pos.detach().cpu().tolist()
+                        lens_t = torch.tensor(
+                            [max(0, len(to_eval_seqs[valid_idxs[pos]]) - min_len) for pos in ok_pos_cpu],
+                            dtype=torch.float32,
+                            device=dev,
+                        )
+                        scores_pen = torch.where(raw_scores > -4.5, raw_scores - length_penalty * lens_t, raw_scores)
+                    else:
+                        ok_pos_cpu = ok_pos.detach().cpu().tolist()
+                        scores_pen = raw_scores
+
+                    # Single GPU->CPU reward transfer per step
+                    scores_cpu = scores_pen.detach().cpu().tolist()
+                    for j_local, pos in enumerate(ok_pos_cpu):
+                        orig_i = valid_idxs[pos]
+                        rv = float(scores_cpu[j_local])
+                        eval_r_map[orig_i] = rv
+                        if use_dropout and to_eval_keys[orig_i] not in seen_cache and rv > -1.0:
+                            drop_recheck_pos.append(pos)
+                            drop_recheck_idx.append(orig_i)
+
+                # Batch re-evaluate strong formulas discovered during dropout steps cleanly (no drop)
+                if drop_recheck_pos:
+                    rc_pos_t = torch.tensor(drop_recheck_pos, dtype=torch.long, device=dev)
+                    clean_scores = batch_tensor_score_fn(mats.index_select(0, rc_pos_t), False, rng).to(torch.float32)
+                    if length_penalty > 0.0:
+                        lens_rc = torch.tensor(
+                            [max(0, len(to_eval_seqs[oi]) - min_len) for oi in drop_recheck_idx],
+                            dtype=torch.float32,
+                            device=dev,
+                        )
+                        clean_scores = torch.where(clean_scores > -4.5, clean_scores - length_penalty * lens_rc, clean_scores)
+                    clean_cpu = clean_scores.detach().cpu().tolist()
+                    for oi, cr in zip(drop_recheck_idx, clean_cpu):
+                        k_rc = to_eval_keys[oi]
+                        cr_f = float(cr)
+                        seen_cache[k_rc] = cr_f
+                        for p_idx in range(p_cnt):
+                            if k_rc in policy_keys[p_idx] and cr_f > halls[p_idx].get(k_rc, -1e9):
+                                halls[p_idx][k_rc] = cr_f
+
+            for orig_i, key in enumerate(to_eval_keys):
+                rv = eval_r_map.get(orig_i, -5.0)
+                unique_rewards[key] = rv
+                if not use_dropout:
+                    seen_cache[key] = rv
+                    for p_idx in range(p_cnt):
+                        if key in policy_keys[p_idx] and rv > halls[p_idx].get(key, -1e9):
+                            halls[p_idx][key] = rv
+
+        rewards_list = [0.0] * total_samples
+        for key, idxs in unique_map.items():
+            rv = unique_rewards[key]
+            for idx_b in idxs:
+                rewards_list[idx_b] = rv
+
+        rewards_mat = torch.tensor(rewards_list, dtype=torch.float32, device=dev).view(p_cnt, bs)
+        adv = (rewards_mat - rewards_mat.mean(dim=1, keepdim=True)) / (rewards_mat.std(dim=1, keepdim=True) + 1e-5)
         active_f = torch.stack(active_masks, dim=1).to(torch.float32)
-        seq_lp = (torch.stack(log_probs, dim=1) * active_f).sum(dim=1)
-        seq_ent = (torch.stack(entropies, dim=1) * active_f).sum(dim=1)
-        pg_loss = -(seq_lp * adv).mean()
-        # Sum entropy over active steps (fixes 7x accidental shrinkage from .mean()!)
-        ent_loss = -ent_coef * seq_ent.mean()
+        seq_lp = (torch.stack(log_probs, dim=1) * active_f).sum(dim=1).view(p_cnt, bs)
+        seq_ent = (torch.stack(entropies, dim=1) * active_f).sum(dim=1).view(p_cnt, bs)
+        # Sum across independent policies so each policy retains identical gradient magnitude
+        pg_loss = -(seq_lp * adv).mean(dim=1).sum()
+        ent_loss = -ent_coef * seq_ent.mean(dim=1).sum()
         loss = pg_loss + ent_loss
 
-        opt.zero_grad()
+        opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         opt.step()
         if lord is not None:
             lord.step()
 
         if step % log_every == 0 or step == steps - 1:
-            top_score = max(hall_of_fame.values()) if hall_of_fame else -5.0
+            bests = [max(h.values()) if h else -5.0 for h in halls]
+            uniq_tot = sum(len(h) for h in halls)
             if rank_mon is not None:
                 rk = rank_mon.compute()
                 ranks_hist.append(rk)
                 print(
-                    f"  [{track_tag} {arch}] step {step+1:3d}/{steps} | "
-                    f"avg_rew={rewards.mean().item():.3f} | {metric_label}={top_score:.3f} | "
-                    f"unique={len(hall_of_fame)} | rank={rk:.2f}"
+                    f"  [{track_tag} {arch} P={p_cnt}x{bs}] step {step+1:3d}/{steps} | "
+                    f"avg_rew={rewards_mat.mean().item():.3f} | {metric_label}={max(bests):.3f} | "
+                    f"unique={len(seen_cache)}(sum={uniq_tot}) | rank={rk:.2f}",
+                    flush=True,
                 )
             else:
                 print(
-                    f"  [{track_tag} {arch}] step {step+1:3d}/{steps} | "
-                    f"{metric_label}={top_score:.3f} | unique={len(hall_of_fame)}"
+                    f"  [{track_tag} {arch} P={p_cnt}x{bs}] step {step+1:3d}/{steps} | "
+                    f"{metric_label}={max(bests):.3f} | unique={len(seen_cache)}(sum={uniq_tot})",
+                    flush=True,
                 )
 
-    top_items = sorted(((sc, list(k)) for k, sc in hall_of_fame.items()), key=lambda x: x[0], reverse=True)
-    info = {
-        "arch": arch,
-        "device": describe_device(dev),
-        "unique_evaluated": len(hall_of_fame),
-        "ranks": ranks_hist,
-    }
-    return top_items[:top_n], info
+    per_seed_tops: list[list[tuple[float, list[int]]]] = []
+    per_seed_infos: list[dict[str, Any]] = []
+    for p_idx, sd in enumerate(seed_list):
+        top_items = sorted(((sc, list(k)) for k, sc in halls[p_idx].items()), key=lambda x: x[0], reverse=True)
+        per_seed_tops.append(top_items[:top_n])
+        per_seed_infos.append({
+            "arch": arch,
+            "seed": sd,
+            "device": dev_str,
+            "batch_size_per_seed": bs,
+            "fused_policies": p_cnt,
+            "unique_evaluated": len(halls[p_idx]),
+            "ranks": ranks_hist if track_ranks else [],
+        })
+    return per_seed_tops, per_seed_infos
 
 
 def save_track_bundle(

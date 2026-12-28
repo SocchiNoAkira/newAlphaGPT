@@ -5,8 +5,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import torch
 
-from core_platform.core_utils.metrics import compute_metrics, fast_yearly_score
+from core_platform.core_utils.metrics import (
+    compute_metrics,
+    fast_yearly_score_batch_tensor,
+    precompute_year_bounds,
+)
 
 
 def _prepare_gold_cache(panel: dict[str, Any]) -> dict[str, np.ndarray]:
@@ -175,40 +180,132 @@ def simulate_gold_timing(
     return {"nav": nav_s, "turnovers": to_s, "metrics": metrics, "trades": trades, "dominance_ratio": dom}
 
 
-def fast_score_gold(score_1d: np.ndarray, panel: dict[str, Any], start_idx: int, end_idx: int, min_hold_days: int = 1) -> float:
+def batch_score_gold_tensor(
+    scores_b: torch.Tensor,
+    panel: dict[str, Any],
+    start_idx: int,
+    end_idx: int,
+    min_hold_days: int = 5,
+) -> torch.Tensor:
+    """Pure-PyTorch batched GPU timing scorer for Track 2 ([U, 1, T] or [U, T] -> [U], zero syncs!)."""
+    s_all = scores_b[:, 0, :] if scores_b.ndim == 3 else scores_b
+    u = s_all.shape[0]
+    dev = s_all.device
+    if u == 0:
+        return torch.empty(0, device=dev, dtype=torch.float32)
+    n_days = end_idx - start_idx + 1
+    if n_days < 10:
+        return torch.full((u,), -5.0, device=dev, dtype=torch.float32)
+
     cache = _prepare_gold_cache(panel)
     rules = panel["cfg"]["rules"]
     cost_rate = float(rules["buy_fee_rate"]) + float(rules["slippage_rate"])
-    tgt_w = score_to_target_weights(
-        score_1d, cache["vol20"], cache["us_gc_ret"],
-        target_vol=float(rules["target_vol"]),
-        jump_cap=float(rules["overnight_jump_cap"]),
-        min_hold_days=min_hold_days,
-        gc=panel["gold_hfq_close"],
-        ma60=cache["ma60"],
+    target_vol = float(rules["target_vol"])
+    jump_cap = float(rules["overnight_jump_cap"])
+    step = max(1, int(min_hold_days))
+
+    # Strictly causal prefix slice <= end_idx so future mutations > end_idx give 0.0 diff!
+    s_pre = torch.nan_to_num(s_all[:, : end_idx + 1].to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    l_pre = s_pre.shape[1]
+    win = 250
+    pad_len = win - 1
+    s_pad = torch.cat([torch.zeros((u, pad_len), dtype=torch.float32, device=dev), s_pre], dim=1)
+    v_pad = torch.cat(
+        [
+            torch.zeros((1, pad_len), dtype=torch.float32, device=dev),
+            torch.ones((1, l_pre), dtype=torch.float32, device=dev),
+        ],
+        dim=1,
     )
-    gr = cache["gold_ret"]
-    cr = cache["cash_ret"]
-    n_days = end_idx - start_idx + 1
-    nav = np.ones(n_days, dtype=np.float64)
-    tos = np.zeros(n_days, dtype=np.float64)
-    cur_w = 0.0
-    for k in range(1, n_days):
-        t = start_idx + k
-        step_ret = cur_w * gr[t] + (1.0 - cur_w) * cr[t]
-        cur_w = float(np.clip(cur_w * (1.0 + gr[t]) / max(1.0 + step_ret, 1e-9), 0.0, 1.0))
-        dw = tgt_w[t - 1]
-        d = abs(dw - cur_w)
-        if d < 0.05:
-            dw = cur_w
-            d = 0.0
-        tos[k] = d
-        cur_w = dw
-        nav[k] = nav[k - 1] * max(1.0 + step_ret - d * cost_rate, 0.01)
-    # Anti-extreme dominance: penalize being 100% cash or 100% permanently long
-    active_ratio = float(np.mean(tgt_w[start_idx:end_idx] > 0.1))
-    dom = max(active_ratio, 1.0 - active_ratio)
-    return fast_yearly_score(nav, cache["years"][start_idx : end_idx + 1], tos, dom, dominance_limit=0.90, to_limit=18.0)
+    s_wins = s_pad.unfold(-1, win, 1)  # [U, l_pre, 250]
+    v_wins = v_pad.unfold(-1, win, 1)  # [1, l_pre, 250]
+    v_cnt = v_wins.sum(dim=-1)         # [1, l_pre]
+    mu = (s_wins * v_wins).sum(dim=-1) / v_cnt.clamp(min=1.0)
+    var = (((s_wins - mu.unsqueeze(-1)) * v_wins) ** 2).sum(dim=-1) / (v_cnt - 1.0).clamp(min=1.0)
+    sd = torch.sqrt(var.clamp(min=0.0)) + 1e-6
+    z = torch.where(v_cnt >= 40.0, ((s_pre - mu) / sd).clamp(-4.0, 4.0), torch.zeros_like(s_pre))
+    th = torch.tanh(0.8 * z)
+
+    g_cache = panel.setdefault("_gpu_cache", {})
+    g_key = ("2", str(dev), int(start_idx), int(end_idx), step)
+    gc = g_cache.get(g_key)
+    if gc is None:
+        ma60 = cache["ma60"][: end_idx + 1]
+        gc_p = panel["gold_hfq_close"][: end_idx + 1]
+        in_up = torch.tensor(np.isfinite(ma60) & (gc_p >= ma60), dtype=torch.bool, device=dev).unsqueeze(0)
+        vol_scale = torch.tensor(np.clip(target_vol / np.maximum(cache["vol20"][: end_idx + 1], 0.08), 0.60, 1.0), dtype=torch.float32, device=dev).unsqueeze(0)
+        jump_ok = torch.tensor(cache["us_gc_ret"][: end_idx + 1] > jump_cap, dtype=torch.bool, device=dev)
+        gr_np = cache["gold_ret"][start_idx : end_idx + 1]
+        cr_np = cache["cash_ret"][start_idx : end_idx + 1]
+        # Exact segment ticks across [1..n_days-1] stepped by min_hold_days
+        tick_ks = list(range(1, n_days, step))
+        ends_ks = tick_ks[1:] + [n_days]
+        lengths_np = np.array([e - s for s, e in zip(tick_ks, ends_ks)], dtype=np.int64)
+        # Precompute relative growth within each segment (1.0 at start of day k_r)
+        seg_g = np.array([float(np.prod(1.0 + gr_np[s:e])) for s, e in zip(tick_ks, ends_ks)], dtype=np.float64)
+        seg_c = np.array([float(np.prod(1.0 + cr_np[s:e])) for s, e in zip(tick_ks, ends_ks)], dtype=np.float64)
+        gr_t = torch.tensor(gr_np, dtype=torch.float32, device=dev)
+        cr_t = torch.tensor(cr_np, dtype=torch.float32, device=dev)
+        tick_sig_ts = torch.tensor([start_idx + k - 1 for k in tick_ks], dtype=torch.long, device=dev)
+        tick_exec_ts = torch.tensor([start_idx + k for k in tick_ks], dtype=torch.long, device=dev)
+        tick_ks_t = torch.tensor(tick_ks, dtype=torch.long, device=dev)
+        lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
+        seg_g_t = torch.tensor(seg_g, dtype=torch.float32, device=dev)
+        seg_c_t = torch.tensor(seg_c, dtype=torch.float32, device=dev)
+        ys, ye = precompute_year_bounds(cache["years"][start_idx : end_idx + 1], dev)
+        jump_py = [bool(x) for x in (cache["us_gc_ret"][: end_idx + 1] > jump_cap)[[start_idx + k for k in tick_ks]]]
+        gc = (in_up, vol_scale, jump_py, gr_t, cr_t, tick_sig_ts, tick_ks_t, lengths_t, seg_g_t, seg_c_t, ys, ye)
+        g_cache[g_key] = gc
+
+    in_up, vol_scale, jump_py, gr_t, cr_t, tick_sig_ts, tick_ks_t, lengths_t, seg_g_t, seg_c_t, ys, ye = gc
+    raw_w = torch.where(in_up, 0.65 + 0.35 * th, 0.15 + 0.30 * th.clamp(-0.5, 1.0))
+    desired_all = (torch.round(raw_w.clamp(0.0, 1.0) * 4.0) / 4.0) * vol_scale  # [U, l_pre]
+
+    r_cnt = int(tick_ks_t.numel())
+    cur_sig = torch.zeros(u, dtype=torch.float32, device=dev)
+    cur_port = torch.zeros(u, dtype=torch.float32, device=dev)
+    w_seg = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    fee_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    to_r = torch.zeros((u, r_cnt), dtype=torch.float32, device=dev)
+    active_ticks = torch.zeros(u, dtype=torch.float32, device=dev)
+    lengths_f = lengths_t.to(torch.float32)
+
+    desired_ticks = desired_all.index_select(1, tick_sig_ts)  # [U, R]
+
+    for r in range(r_cnt):
+        des = desired_ticks[:, r]
+        if jump_py[r]:
+            des = torch.where(des > cur_sig, torch.minimum(des, cur_sig + 0.50), des)
+        chg = (des - cur_sig).abs() >= 0.20
+        cur_sig = torch.where(chg, des.clamp(0.0, 1.0), cur_sig)
+        # Rebalance port weight only if drift >= 0.05 (matches simulate_gold_timing)
+        diff = cur_sig - cur_port
+        do_trade = diff.abs() >= 0.05
+        d_abs = torch.where(do_trade, diff.abs(), torch.zeros_like(diff))
+        cur_port = torch.where(do_trade, cur_sig, cur_port)
+        w_seg[:, r] = cur_port
+        to_r[:, r] = d_abs
+        fee_r[:, r] = d_abs * cost_rate
+        active_ticks = active_ticks + (cur_sig > 0.10).to(torch.float32) * lengths_f[r]
+        # Natural weight drift across the segment
+        sg = seg_g_t[r]
+        sc = seg_c_t[r]
+        cur_port = (cur_port * sg / (cur_port * sg + (1.0 - cur_port) * sc).clamp(min=1e-6)).clamp(0.0, 1.0)
+
+    w_daily_rest = torch.repeat_interleave(w_seg, lengths_t, dim=1)  # [U, n_days - 1]
+    step_ret = w_daily_rest * gr_t[1:].unsqueeze(0) + (1.0 - w_daily_rest) * cr_t[1:].unsqueeze(0)
+    fee_daily = torch.zeros((u, n_days), dtype=torch.float32, device=dev)
+    fee_daily.scatter_(1, tick_ks_t.unsqueeze(0).expand(u, r_cnt), fee_r)
+    nav_rest = torch.cumprod((1.0 + step_ret - fee_daily[:, 1:]).clamp(min=0.01), dim=1)
+    nav_arr = torch.cat([torch.ones((u, 1), dtype=torch.float32, device=dev), nav_rest], dim=1)
+    mean_to = to_r.sum(dim=1) / max(n_days, 1)
+    active_ratio = active_ticks / max(n_days - 1, 1)
+    dom = torch.maximum(active_ratio, 1.0 - active_ratio)
+
+    return fast_yearly_score_batch_tensor(
+        nav_arr, ys, ye, mean_to, dom,
+        dominance_limit=0.90, to_limit=18.0,
+    )
 
 
 def compute_zero_ai_shell_weights(panel: dict[str, Any], target_vol: float | None = None) -> np.ndarray:

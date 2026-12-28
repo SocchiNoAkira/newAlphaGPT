@@ -14,18 +14,18 @@ import torch
 def _safe_pad_left(x: torch.Tensor, pad_len: int, fill_value: float = 0.0) -> torch.Tensor:
     if pad_len <= 0:
         return x
-    pad = torch.full((x.shape[0], pad_len), fill_value, dtype=x.dtype, device=x.device)
-    return torch.cat([pad, x], dim=1)
+    pad = torch.full((*x.shape[:-1], pad_len), fill_value, dtype=x.dtype, device=x.device)
+    return torch.cat([pad, x], dim=-1)
 
 
 def ts_delay(x: torch.Tensor, d: int, fill_value: float = 0.0) -> torch.Tensor:
     if d <= 0:
         return x
-    n, t = x.shape
+    t = x.shape[-1]
     if d >= t:
         return torch.full_like(x, fill_value)
-    pad = torch.full((n, d), fill_value, dtype=x.dtype, device=x.device)
-    return torch.cat([pad, x[:, :-d]], dim=1)
+    pad = torch.full((*x.shape[:-1], d), fill_value, dtype=x.dtype, device=x.device)
+    return torch.cat([pad, x[..., :-d]], dim=-1)
 
 
 def ts_delta(x: torch.Tensor, d: int) -> torch.Tensor:
@@ -33,12 +33,12 @@ def ts_delta(x: torch.Tensor, d: int) -> torch.Tensor:
 
 
 def ts_mean(x: torch.Tensor, window: int) -> torch.Tensor:
-    """Strictly causal rolling mean using only t-window+1 .. t."""
+    """Strictly causal rolling mean using only t-window+1 .. t (supports [N, T] and [B, N, T])."""
     if window <= 1:
         return x
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     padded = _safe_pad_left(x_clean, window - 1, fill_value=0.0)
-    wins = padded.unfold(1, window, 1)  # [N, T, W]
+    wins = padded.unfold(-1, window, 1)
     return wins.mean(dim=-1)
 
 
@@ -47,7 +47,7 @@ def ts_std(x: torch.Tensor, window: int, eps: float = 1e-6) -> torch.Tensor:
         return torch.zeros_like(x)
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     padded = _safe_pad_left(x_clean, window - 1, fill_value=0.0)
-    wins = padded.unfold(1, window, 1)
+    wins = padded.unfold(-1, window, 1)
     return wins.std(dim=-1, unbiased=False) + eps
 
 
@@ -56,7 +56,7 @@ def ts_max(x: torch.Tensor, window: int) -> torch.Tensor:
         return x
     x_clean = torch.nan_to_num(x, nan=-1e6, posinf=1e6, neginf=-1e6)
     padded = _safe_pad_left(x_clean, window - 1, fill_value=-1e6)
-    wins = padded.unfold(1, window, 1)
+    wins = padded.unfold(-1, window, 1)
     return wins.max(dim=-1).values
 
 
@@ -66,7 +66,7 @@ def ts_decay_linear(x: torch.Tensor, window: int) -> torch.Tensor:
         return x
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     padded = _safe_pad_left(x_clean, window - 1, fill_value=0.0)
-    wins = padded.unfold(1, window, 1)
+    wins = padded.unfold(-1, window, 1)
     w = torch.arange(1, window + 1, dtype=x.dtype, device=x.device)
     w = w / w.sum()
     return (wins * w).sum(dim=-1)
@@ -77,15 +77,13 @@ def ts_rank(x: torch.Tensor, window: int) -> torch.Tensor:
     if window <= 1:
         return torch.full_like(x, 0.5)
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-    # Pad left with first valid edge value or 0? Using NaN masks early samples cleanly!
     padded = _safe_pad_left(x_clean, window - 1, fill_value=float("nan"))
-    wins = padded.unfold(1, window, 1)  # [N, T, W]
-    curr = wins[:, :, -1:]
+    wins = padded.unfold(-1, window, 1)
+    curr = wins[..., -1:]
     valid = ~torch.isnan(wins)
     valid_cnt = valid.sum(dim=-1).clamp(min=1).to(x.dtype)
     less_eq = ((wins <= curr) & valid).sum(dim=-1).to(x.dtype)
     rank = less_eq / valid_cnt
-    # For single-element startup windows keep neutral 0.5
     rank = torch.where(valid.sum(dim=-1) <= 1, torch.full_like(rank, 0.5), rank)
     return rank
 
@@ -94,7 +92,7 @@ def rolling_mad_norm(x: torch.Tensor, window: int = 120, clamp_val: float = 5.0,
     """Strictly causal rolling MAD normalization (replaces original AlphaGPT's look-ahead full-series norm)."""
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     padded = _safe_pad_left(x_clean, window - 1, fill_value=float("nan"))
-    wins = padded.unfold(1, window, 1)  # [N, T, W]
+    wins = padded.unfold(-1, window, 1)
     med = torch.nanmedian(wins, dim=-1).values
     mad = torch.nanmedian((wins - med.unsqueeze(-1)).abs(), dim=-1).values + eps
     norm = (x_clean - med) / mad
@@ -113,7 +111,7 @@ def rolling_slope_r2(close: torch.Tensor, window: int = 20, eps: float = 1e-8) -
     """Classic smooth-momentum score: OLS slope of log(price) * R^2 over past `window` days."""
     log_c = torch.log(torch.clamp(close, min=eps))
     padded = _safe_pad_left(log_c, window - 1, fill_value=0.0)
-    wins = padded.unfold(1, window, 1)  # [N, T, W]
+    wins = padded.unfold(-1, window, 1)
     x_idx = torch.arange(window, dtype=close.dtype, device=close.device)
     x_c = x_idx - x_idx.mean()
     xx = (x_c * x_c).sum() + eps
@@ -126,14 +124,14 @@ def rolling_slope_r2(close: torch.Tensor, window: int = 20, eps: float = 1e-8) -
     r2 = (xy * xy) / (xx * yy)
     score = slope * r2 * float(window)  # scale to approx window-period smooth log-return
     # Zero out warmup bars where left-padding contaminates regression
-    score[:, : window - 1] = 0.0
+    score[..., : window - 1] = 0.0
     return torch.nan_to_num(score, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def rolling_downside_vol(ret: torch.Tensor, window: int = 20, eps: float = 1e-6) -> torch.Tensor:
     neg_sq = torch.clamp(torch.nan_to_num(ret, nan=0.0), max=0.0) ** 2
     padded = _safe_pad_left(neg_sq, window - 1, fill_value=0.0)
-    wins = padded.unfold(1, window, 1)
+    wins = padded.unfold(-1, window, 1)
     return torch.sqrt(wins.mean(dim=-1) + eps) * float(np.sqrt(252.0))
 
 
@@ -147,16 +145,25 @@ def rolling_drawdown(close: torch.Tensor, window: int = 20, eps: float = 1e-8) -
 def cs_rank(x: torch.Tensor, tradable_mask: torch.Tensor | None = None) -> torch.Tensor:
     """Pure PyTorch O(N log N * T) masked cross-sectional exact average-tie percentile rank in [0, 1].
 
-    Zero Python loops and zero CPU-GPU transfers; executes identically on CPU and CUDA GPU.
+    Supports both 2D [N, T] and 3D [B, N, T]. Zero Python loops and zero CPU-GPU transfers;
+    executes identically on CPU and CUDA GPU.
     """
-    n, t = x.shape
+    squeeze = (x.ndim == 2)
+    if squeeze:
+        m3 = None if tradable_mask is None else tradable_mask.unsqueeze(0)
+        return cs_rank(x.unsqueeze(0), m3).squeeze(0)
+    if x.ndim != 3:
+        raise ValueError(f"cs_rank expects 2D [N, T] or 3D [B, N, T], got shape {tuple(x.shape)}")
+
+    b, n, t = x.shape
     device = x.device
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-    mask = (
-        torch.ones((n, t), dtype=torch.bool, device=device)
-        if tradable_mask is None
-        else tradable_mask.to(device=device, dtype=torch.bool)
-    )
+    if tradable_mask is None:
+        mask = torch.ones((b, n, t), dtype=torch.bool, device=device)
+    elif tradable_mask.ndim == 2:
+        mask = tradable_mask.to(device=device, dtype=torch.bool).unsqueeze(0).expand(b, n, t)
+    else:
+        mask = tradable_mask.to(device=device, dtype=torch.bool)
     if n == 0:
         return torch.zeros_like(x_clean)
     if n == 1:
@@ -166,21 +173,21 @@ def cs_rank(x: torch.Tensor, tradable_mask: torch.Tensor | None = None) -> torch
     sentinel = torch.full_like(x_clean, float("inf"))
     x_masked = torch.where(mask, x_clean, sentinel)
 
-    pos = torch.arange(n, dtype=x.dtype, device=device).unsqueeze(1).expand(n, t)
+    pos = torch.arange(n, dtype=x.dtype, device=device).view(1, n, 1).expand(b, n, t)
 
-    # Forward stable sort: a tie group starting at p gets positions p, p+1, ..., p+k-1.
-    _, order_fwd = torch.sort(x_masked, dim=0, stable=True)
-    rank_fwd = torch.empty((n, t), dtype=x.dtype, device=device)
-    rank_fwd.scatter_(0, order_fwd, pos)
+    # Forward stable sort along asset dim=1: tie group starting at p gets p, p+1, ..., p+k-1.
+    _, order_fwd = torch.sort(x_masked, dim=1, stable=True)
+    rank_fwd = torch.empty((b, n, t), dtype=x.dtype, device=device)
+    rank_fwd.scatter_(1, order_fwd, pos)
 
-    # Reversed-input stable sort: the same tie group gets positions p+k-1, ..., p+1, p.
-    _, order_rev = torch.sort(x_masked.flip(0), dim=0, stable=True)
+    # Reversed-input stable sort: same tie group gets p+k-1, ..., p+1, p.
+    _, order_rev = torch.sort(x_masked.flip(1), dim=1, stable=True)
     orig_idx_rev = (n - 1) - order_rev
-    rank_rev = torch.empty((n, t), dtype=x.dtype, device=device)
-    rank_rev.scatter_(0, orig_idx_rev, pos)
+    rank_rev = torch.empty((b, n, t), dtype=x.dtype, device=device)
+    rank_rev.scatter_(1, orig_idx_rev, pos)
 
     avg_pos = 0.5 * (rank_fwd + rank_rev)
-    cnt = mask.sum(dim=0, keepdim=True)
+    cnt = mask.sum(dim=1, keepdim=True)
     denom = (cnt - 1).clamp(min=1).to(x.dtype)
     rank = avg_pos / denom
     rank = torch.where(cnt == 1, torch.full_like(rank, 0.5), rank)
@@ -189,16 +196,26 @@ def cs_rank(x: torch.Tensor, tradable_mask: torch.Tensor | None = None) -> torch
 
 
 def cs_zscore(x: torch.Tensor, tradable_mask: torch.Tensor | None = None, clamp_val: float = 4.0, eps: float = 1e-6) -> torch.Tensor:
-    """Masked cross-sectional z-score across tradable assets at each date t."""
+    """Masked cross-sectional z-score across tradable assets at each date t (supports [N, T] and [B, N, T])."""
+    squeeze = (x.ndim == 2)
+    if squeeze:
+        m3 = None if tradable_mask is None else tradable_mask.unsqueeze(0)
+        return cs_zscore(x.unsqueeze(0), m3, clamp_val=clamp_val, eps=eps).squeeze(0)
+    if x.ndim != 3:
+        raise ValueError(f"cs_zscore expects 2D [N, T] or 3D [B, N, T], got shape {tuple(x.shape)}")
+
+    b, n, t = x.shape
     x_clean = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     if tradable_mask is None:
-        mask = torch.ones_like(x_clean, dtype=torch.bool)
+        mask = torch.ones((b, n, t), dtype=torch.bool, device=x.device)
+    elif tradable_mask.ndim == 2:
+        mask = tradable_mask.to(device=x.device, dtype=torch.bool).unsqueeze(0).expand(b, n, t)
     else:
         mask = tradable_mask.to(device=x.device, dtype=torch.bool)
     m_f = mask.to(x.dtype)
-    cnt = m_f.sum(dim=0, keepdim=True).clamp(min=1.0)
-    mean = (x_clean * m_f).sum(dim=0, keepdim=True) / cnt
-    var = (((x_clean - mean) * m_f) ** 2).sum(dim=0, keepdim=True) / cnt
+    cnt = m_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+    mean = (x_clean * m_f).sum(dim=1, keepdim=True) / cnt
+    var = (((x_clean - mean) * m_f) ** 2).sum(dim=1, keepdim=True) / cnt
     std = torch.sqrt(var + eps)
     z = (x_clean - mean) / std
     z = torch.where(mask, torch.clamp(z, -clamp_val, clamp_val), torch.zeros_like(z))

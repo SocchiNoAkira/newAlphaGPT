@@ -28,14 +28,14 @@ from core_platform.data_sources.snapshot_manager import SnapshotManager
 from core_platform.trainer_base import (
     date_idx,
     describe_device,
-    resolve_device,
+    require_cuda_device,
     save_track_bundle,
-    train_rl_arch,
+    train_rl_population_gpu,
 )
 from tracks.gold_macro.backtest import (
+    batch_score_gold_tensor,
     compute_baselines,
     compute_zero_ai_shell_weights,
-    fast_score_gold,
     simulate_gold_timing,
 )
 from tracks.gold_macro.data_fetcher import load_aligned_panel
@@ -79,13 +79,13 @@ def run_training(
     seed: int = 42,
     steps_override: int | None = None,
     n_seeds: int = 3,
-    device: str = "auto",
+    device: str = "cuda",
 ) -> dict[str, Any]:
+    dev = require_cuda_device(device)
     t0_all = time.time()
     panel = load_aligned_panel(offline_only=True)
     cfg, dates = panel["cfg"], panel["dates"]
     raw_dict, mask_t = _build_raw_tensors(panel)
-    dev = resolve_device(device)
 
     la = assert_no_lookahead(compute_features_2, raw_dict, mask_t, check_idx=800, atol=1e-5)
     print(f"[2-V2 Audit] Look-ahead test: passed={la['passed']} | max_diff={la['max_diff_mutated_future']} | device={describe_device(dev)}")
@@ -93,6 +93,8 @@ def run_training(
         raise RuntimeError(f"Track 2 failed anti-lookahead: {la}")
 
     feat_t = compute_features_2(raw_dict, mask_t)
+    feat_dev = feat_t.to(dev, non_blocking=True)
+    mask_dev = mask_t.to(dev, non_blocking=True)
     feat_np = feat_t.detach().cpu().numpy()
     target_1d, valid_tmask_1d = compute_forward_1d_target(panel["gold_hfq_open"], horizon=10)
 
@@ -106,10 +108,10 @@ def run_training(
     live_spec = build_live_fit_spec(dates, sp["train_start"], purge_days=purge_days, n_internal_folds=3)
 
     tcfg = dict(cfg["training"])
-    tcfg["batch_size"] = min(int(tcfg.get("batch_size", 128)), 96)
     steps = steps_override if steps_override else 18
     seeds = [seed + i * 983 for i in range(max(1, n_seeds))]
     vm = RPNStackVM(VOCAB_2)
+    subexpr_cache: dict[tuple, torch.Tensor] = {}
 
     def _make_wf_eval(folds_list: list[dict[str, Any]], mh: int):
         def _eval(score_1d_mat: np.ndarray) -> dict[str, Any]:
@@ -149,53 +151,67 @@ def run_training(
         rl_end = in_folds[0]["train_e"]
         wf_eval_fn = _make_wf_eval(in_folds, win_mh)
 
-        def _score_gold_rl(arr: np.ndarray, _rng: np.random.Generator, _drop: bool) -> float:
-            return fast_score_gold(arr, panel, fit_s, rl_end, min_hold_days=win_mh)
+        def _batch_score_gold_rl(mats: torch.Tensor, _drop: bool, _rng: np.random.Generator) -> torch.Tensor:
+            return batch_score_gold_tensor(mats, panel, fit_s, rl_end, min_hold_days=win_mh)
 
-        pooled_cands, seed_runs_out, arch_info_out, score_cache = [], [], [], {}
-        for sd in seeds:
-            top_l, info_l = train_rl_arch(
-                track_tag=f"2-V2:{label}", arch="looped", vocab=VOCAB_2, feat_t=feat_t, mask_t=mask_t,
-                tr_s=fit_s, tr_e=rl_end, tcfg=tcfg, seed=sd, steps=steps,
-                score_fn=_score_gold_rl, device=dev, is_1d=True, top_n=40, log_every=max(steps, 10),
-                allow_eos=True, min_len=2, length_penalty=0.03,
-            )
-            top_s, info_s = train_rl_arch(
-                track_tag=f"2-V2:{label}", arch="standard", vocab=VOCAB_2, feat_t=feat_t, mask_t=mask_t,
-                tr_s=fit_s, tr_e=rl_end, tcfg=tcfg, seed=sd + 101, steps=steps,
-                score_fn=_score_gold_rl, device=dev, is_1d=True, top_n=40, log_every=max(steps, 10),
-                allow_eos=True, min_len=2, length_penalty=0.03,
-            )
-            arch_info_out.extend([{**info_l, "seed": sd}, {**info_s, "seed": sd}])
+        tops_l, infos_l = train_rl_population_gpu(
+            track_tag=f"2-V2:{label}", arch="looped", vocab=VOCAB_2, feat_t=feat_dev, mask_t=mask_dev,
+            tr_s=fit_s, tr_e=rl_end, tcfg=tcfg, seeds=seeds, steps=steps,
+            batch_tensor_score_fn=_batch_score_gold_rl, device=dev, is_1d=True, top_n=40, log_every=max(steps, 10),
+            allow_eos=True, min_len=2, length_penalty=0.03, subexpr_cache=subexpr_cache,
+        )
+        tops_s, infos_s = train_rl_population_gpu(
+            track_tag=f"2-V2:{label}", arch="standard", vocab=VOCAB_2, feat_t=feat_dev, mask_t=mask_dev,
+            tr_s=fit_s, tr_e=rl_end, tcfg=tcfg, seeds=[sd + 101 for sd in seeds], steps=steps,
+            batch_tensor_score_fn=_batch_score_gold_rl, device=dev, is_1d=True, top_n=40, log_every=max(steps, 10),
+            allow_eos=True, min_len=2, length_penalty=0.03, subexpr_cache=subexpr_cache,
+        )
+        arch_info_out: list[dict[str, Any]] = infos_l + infos_s
+
+        all_keys: list[tuple[int, ...]] = []
+        seen_k: set[tuple[int, ...]] = set()
+        for tops in (tops_l, tops_s):
+            for top_list in tops:
+                for _, toks in top_list:
+                    ct = tuple(strip_eos(toks, VOCAB_2))
+                    if ct and ct not in seen_k:
+                        seen_k.add(ct)
+                        all_keys.append(ct)
+        score_cache: dict[tuple[int, ...], np.ndarray] = {}
+        if all_keys:
+            mats_top, v_idxs = vm.execute_batch([list(k) for k in all_keys], feat_dev, tradable_mask=mask_dev, subexpr_cache=subexpr_cache)
+            if mats_top.shape[0] > 0:
+                mats_np = mats_top.detach().cpu().numpy()
+                for j_m, oi in enumerate(v_idxs):
+                    score_cache[all_keys[oi]] = mats_np[j_m][:1]
+
+        pooled_cands, seed_runs_out = [], []
+        wf_eval_cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        for p_idx, sd in enumerate(seeds):
             sd_cands = []
-            for tr_sc, toks, arch_n in [(sc, t, "looped+LoRD") for sc, t in top_l] + [(sc, t, "standard") for sc, t in top_s]:
+            for tr_sc, toks, arch_n in [(sc, t, "looped+LoRD") for sc, t in tops_l[p_idx]] + [(sc, t, "standard") for sc, t in tops_s[p_idx]]:
                 clean_t = strip_eos(toks, VOCAB_2)
                 k = tuple(clean_t)
-                if not k:
+                if not k or k not in score_cache:
                     continue
-                if k not in score_cache:
-                    mt = vm.execute(clean_t, feat_t, tradable_mask=mask_t)
-                    if mt is None:
-                        continue
-                    score_cache[k] = mt.detach().cpu().numpy()[:1]
                 item = {"tokens": clean_t, "arch": arch_n, "train_score": round(tr_sc, 4), "mat": score_cache[k], "seed": sd}
                 sd_cands.append(item)
                 pooled_cands.append(item)
 
             if capture_seed_runs:
-                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.10)
+                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.10, eval_cache=wf_eval_cache)
                 seed_runs_out.append({"seed": sd, "wf_score": sd_ev["wf_score"], "val_sharpe": sd_ev["mean_sharpe"], "ensemble_size": len(sd_ch)})
 
-        chosen_a, ev_a = select_diverse_ensemble(pooled_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.15)
+        chosen_a, ev_a = select_diverse_ensemble(pooled_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.15, eval_cache=wf_eval_cache)
         vec_a = _combine_scores_1d([x["mat"][0] for x in chosen_a]) if chosen_a else prior_1d.copy()
 
         b_oof_sharpes: list[float] = []
         for fd in in_folds:
-            mb_f = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fd["train_s"], fd["train_e"], FEATURE_NAMES_2, purge_days=12, seed=seed)
+            mb_f = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fd["train_s"], fd["train_e"], FEATURE_NAMES_2, purge_days=12, seed=seed, device=dev)
             pb_f = mb_f.predict_1d(feat_np)
             sb_f = simulate_gold_timing(pb_f, panel, fd["val_s"], fd["val_e"], min_hold_days=win_mh)
             b_oof_sharpes.append(float(sb_f["metrics"].sharpe))
-        model_b = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fit_s, fit_e, FEATURE_NAMES_2, purge_days=12, seed=seed)
+        model_b = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fit_s, fit_e, FEATURE_NAMES_2, purge_days=12, seed=seed, device=dev)
         vec_b = model_b.predict_1d(feat_np)
 
         c_oof_sharpes = [
@@ -363,6 +379,7 @@ def run_training(
             "live_fit_end_date": live_spec["fit_end_date"],
         },
     }
+    subexpr_cache.clear()
     return save_track_bundle(
         track_id=cfg["track_id"], track_name=cfg["track_name"], seed=seed,
         run_meta=run_meta, audit_checks=audit_checks, ensemble_formulas=ensemble_formulas,

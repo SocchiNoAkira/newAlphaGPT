@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+import torch
 
 from core_platform.core_utils.validation import _average_rank_1d, rank_average_scores
 
@@ -228,19 +229,29 @@ def _solve_ridge(X: np.ndarray, y: np.ndarray, w: np.ndarray, alpha: float) -> t
 
 
 def _mean_daily_ic(preds: np.ndarray, y: np.ndarray, t_arr: np.ndarray) -> float:
-    ics: list[float] = []
-    for t in np.unique(t_arr):
-        sel = (t_arr == t)
-        if int(sel.sum()) < 4:
-            continue
-        p = preds[sel]
-        yt = y[sel]
-        if np.std(p) < 1e-9 or np.std(yt) < 1e-9:
-            continue
-        c = float(np.corrcoef(p, yt)[0, 1])
-        if np.isfinite(c):
-            ics.append(c)
-    return float(np.mean(ics)) if ics else -1.0
+    if len(preds) == 0:
+        return -1.0
+    _, inv = np.unique(t_arr, return_inverse=True)
+    n_g = int(inv.max()) + 1
+    cnt = np.bincount(inv, minlength=n_g).astype(np.float64)
+    sx = np.bincount(inv, weights=preds, minlength=n_g)
+    sy = np.bincount(inv, weights=y, minlength=n_g)
+    sxx = np.bincount(inv, weights=preds * preds, minlength=n_g)
+    syy = np.bincount(inv, weights=y * y, minlength=n_g)
+    sxy = np.bincount(inv, weights=preds * y, minlength=n_g)
+    valid = cnt >= 4.0
+    if not np.any(valid):
+        return -1.0
+    c = cnt[valid]
+    vx = sxx[valid] / c - (sx[valid] / c) ** 2
+    vy = syy[valid] / c - (sy[valid] / c) ** 2
+    cov = sxy[valid] / c - (sx[valid] / c) * (sy[valid] / c)
+    ok = (vx > 1e-18) & (vy > 1e-18)
+    if not np.any(ok):
+        return -1.0
+    ics = cov[ok] / np.sqrt(vx[ok] * vy[ok])
+    ics = ics[np.isfinite(ics)]
+    return float(np.mean(ics)) if len(ics) else -1.0
 
 
 def fit_ridge_panel(
@@ -376,6 +387,57 @@ class ShallowGBDTRegressor:
                 best_rv = float(g_r[bi] / (w_r[bi] + self.reg_lambda))
         return best_feat, best_thr, best_lv, best_rv, best_gain
 
+    def _find_best_split_cuda(
+        self,
+        X_bins_t: torch.Tensor,
+        thresholds: list[np.ndarray],
+        g_t: torch.Tensor,
+        w_t: torch.Tensor,
+        feat_idxs: np.ndarray,
+    ) -> tuple[int, float, float, float, float]:
+        """Parallel multi-feature histogram split finder via single flattened CUDA torch.bincount."""
+        dev = g_t.device
+        n_tot = int(g_t.numel())
+        min_child = min(self.min_child_samples, max(8, n_tot // 5))
+        g_tot = g_t.sum()
+        w_tot = w_t.sum()
+        parent_score = (g_tot * g_tot) / (w_tot + self.reg_lambda)
+
+        k_max = self.n_bins
+        f_idx_t = torch.as_tensor(feat_idxs, dtype=torch.long, device=dev)
+        f_sub = len(feat_idxs)
+        b_sub = X_bins_t[:, f_idx_t].transpose(0, 1).contiguous()  # [F_sub, N]
+        offsets = (torch.arange(f_sub, device=dev, dtype=torch.long) * k_max).unsqueeze(1)
+        flat_bins = (b_sub + offsets).reshape(-1)
+        total_slots = f_sub * k_max
+        cnt_h = torch.bincount(flat_bins, minlength=total_slots).view(f_sub, k_max).to(torch.float64)
+        g_h = torch.bincount(flat_bins, weights=g_t.unsqueeze(0).expand(f_sub, n_tot).reshape(-1), minlength=total_slots).view(f_sub, k_max)
+        w_h = torch.bincount(flat_bins, weights=w_t.unsqueeze(0).expand(f_sub, n_tot).reshape(-1), minlength=total_slots).view(f_sub, k_max)
+
+        c_l = torch.cumsum(cnt_h[:, :-1], dim=1)
+        c_r = float(n_tot) - c_l
+        g_l = torch.cumsum(g_h[:, :-1], dim=1)
+        w_l = torch.cumsum(w_h[:, :-1], dim=1)
+        g_r = g_tot - g_l
+        w_r = w_tot - w_l
+
+        max_thr_len = torch.tensor([len(thresholds[int(fi)]) for fi in feat_idxs], device=dev, dtype=torch.long).unsqueeze(1)
+        col_pos = torch.arange(k_max - 1, device=dev, dtype=torch.long).unsqueeze(0)
+        valid = (col_pos < max_thr_len) & (c_l >= float(min_child)) & (c_r >= float(min_child))
+        gains = (g_l * g_l) / (w_l + self.reg_lambda) + (g_r * g_r) / (w_r + self.reg_lambda) - parent_score
+        gains = torch.where(valid, gains, torch.full_like(gains, -1.0))
+        flat_best = int(torch.argmax(gains).item())
+        s_i = flat_best // (k_max - 1)
+        bi = flat_best % (k_max - 1)
+        best_gain = float(gains[s_i, bi].item())
+        if best_gain <= 1e-8:
+            return -1, 0.0, 0.0, 0.0, 0.0
+        best_feat = int(feat_idxs[s_i])
+        best_thr = float(thresholds[best_feat][bi])
+        best_lv = float((g_l[s_i, bi] / (w_l[s_i, bi] + self.reg_lambda)).item())
+        best_rv = float((g_r[s_i, bi] / (w_r[s_i, bi] + self.reg_lambda)).item())
+        return best_feat, best_thr, best_lv, best_rv, best_gain
+
     def _build_node(
         self,
         X_raw: np.ndarray,
@@ -385,18 +447,33 @@ class ShallowGBDTRegressor:
         w: np.ndarray,
         feat_idxs: np.ndarray,
         depth: int,
+        X_bins_t: torch.Tensor | None = None,
+        g_t: torch.Tensor | None = None,
+        w_t: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         leaf_val = float(g.sum() / (w.sum() + self.reg_lambda))
         if depth >= self.max_depth or len(g) < max(16, 2 * min(self.min_child_samples, max(8, len(g) // 4))):
             return {"leaf": round(leaf_val, 8)}
 
-        fi, thr, _, _, gain = self._find_best_split(X_bins, thresholds, g, w, feat_idxs)
+        if X_bins_t is not None and g_t is not None and w_t is not None:
+            fi, thr, _, _, gain = self._find_best_split_cuda(X_bins_t, thresholds, g_t, w_t, feat_idxs)
+        else:
+            fi, thr, _, _, gain = self._find_best_split(X_bins, thresholds, g, w, feat_idxs)
         if fi < 0 or gain <= 1e-8:
             return {"leaf": round(leaf_val, 8)}
         left_m = X_raw[:, fi] <= thr
         right_m = ~left_m
         if not np.any(left_m) or not np.any(right_m):
             return {"leaf": round(leaf_val, 8)}
+        if X_bins_t is not None and g_t is not None and w_t is not None:
+            lm_t = torch.from_numpy(left_m).to(X_bins_t.device)
+            rm_t = ~lm_t
+            return {
+                "f": int(fi),
+                "thr": round(float(thr), 8),
+                "l": self._build_node(X_raw[left_m], X_bins[left_m], thresholds, g[left_m], w[left_m], feat_idxs, depth + 1, X_bins_t[lm_t], g_t[lm_t], w_t[lm_t]),
+                "r": self._build_node(X_raw[right_m], X_bins[right_m], thresholds, g[right_m], w[right_m], feat_idxs, depth + 1, X_bins_t[rm_t], g_t[rm_t], w_t[rm_t]),
+            }
         return {
             "f": int(fi),
             "thr": round(float(thr), 8),
@@ -416,7 +493,13 @@ class ShallowGBDTRegressor:
             out[~left_m] = ShallowGBDTRegressor._eval_node_vec(node["r"], X[~left_m])
         return out
 
-    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None) -> "ShallowGBDTRegressor":
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+        device: str | torch.device | None = None,
+    ) -> "ShallowGBDTRegressor":
         rng = np.random.default_rng(self.seed)
         X = np.nan_to_num(np.asarray(X, dtype=np.float64), nan=0.0, posinf=3.5, neginf=-3.5)
         y = np.nan_to_num(np.asarray(y, dtype=np.float64), nan=0.0, posinf=0.5, neginf=-0.5)
@@ -437,6 +520,16 @@ class ShallowGBDTRegressor:
             if len(th) > 0:
                 X_bins[:, fi] = np.searchsorted(th, X[:, fi], side="right")
 
+        use_cuda = False
+        cuda_dev: torch.device | None = None
+        if device is not None:
+            cand = torch.device(device)
+            if cand.type == "cuda" and torch.cuda.is_available():
+                use_cuda = True
+                cuda_dev = cand
+        X_bins_all_t = torch.from_numpy(X_bins.astype(np.int64)).to(cuda_dev) if use_cuda else None
+        w_all_t = torch.from_numpy(w).to(cuda_dev, dtype=torch.float64) if use_cuda else None
+
         preds = np.full(n_rows, self.base_score, dtype=np.float64)
         row_k = max(24, int(n_rows * self.subsample))
         col_k = max(1, int(round(n_feat * self.colsample)))
@@ -446,7 +539,12 @@ class ShallowGBDTRegressor:
             c_idx = rng.choice(n_feat, size=min(col_k, n_feat), replace=False) if col_k < n_feat else np.arange(n_feat)
             # Negative gradient of 0.5 * w * (y - pred)^2 is w * (y - pred), hessian = w
             g_sub = (y[r_idx] - preds[r_idx]) * w[r_idx]
-            tree = self._build_node(X[r_idx], X_bins[r_idx], thresholds, g_sub, w[r_idx], c_idx, depth=0)
+            if use_cuda and X_bins_all_t is not None and w_all_t is not None:
+                r_t = torch.from_numpy(r_idx).to(cuda_dev, dtype=torch.long)
+                g_t = torch.from_numpy(g_sub).to(cuda_dev, dtype=torch.float64)
+                tree = self._build_node(X[r_idx], X_bins[r_idx], thresholds, g_sub, w[r_idx], c_idx, depth=0, X_bins_t=X_bins_all_t[r_t], g_t=g_t, w_t=w_all_t[r_t])
+            else:
+                tree = self._build_node(X[r_idx], X_bins[r_idx], thresholds, g_sub, w[r_idx], c_idx, depth=0)
             self.trees.append(tree)
             preds += self.learning_rate * self._eval_node_vec(tree, X)
         return self
@@ -518,6 +616,7 @@ class ContestantBModel:
         purge_days: int = 21,
         seed: int = 42,
         half_life_days: float = 900.0,
+        device: str | torch.device | None = None,
     ) -> "ContestantBModel":
         ridge = fit_ridge_panel(
             feat_np, mask_np, target_np, valid_tmask, fit_s, fit_e, feature_names,
@@ -529,7 +628,7 @@ class ContestantBModel:
             reg_lambda=25.0, min_child_samples=60, n_bins=16,
             subsample=0.8, colsample=0.75, seed=seed,
         )
-        gbdt.fit(X, y, sample_weight=w)
+        gbdt.fit(X, y, sample_weight=w, device=device)
         return cls(ridge=ridge, gbdt=gbdt, ridge_weight=0.60)
 
     def predict_rank_matrix(self, feat_np: np.ndarray, mask_np: np.ndarray) -> np.ndarray:
@@ -643,6 +742,7 @@ class ContestantB1DModel:
         purge_days: int = 21,
         seed: int = 42,
         half_life_days: float = 900.0,
+        device: str | torch.device | None = None,
     ) -> "ContestantB1DModel":
         X, y, w, t_arr = _extract_1d_xy(feat_np, target_1d, valid_tmask_1d, fit_s, fit_e, half_life_days=half_life_days)
         f_dim = feat_np.shape[1] if np.asarray(feat_np).ndim == 3 else feat_np.shape[0]
@@ -679,7 +779,7 @@ class ContestantB1DModel:
             reg_lambda=25.0, min_child_samples=40, n_bins=12,
             subsample=0.8, colsample=0.75, seed=seed,
         )
-        gbdt.fit(X, y, sample_weight=w)
+        gbdt.fit(X, y, sample_weight=w, device=device)
 
         r_tr = X @ coef + intercept
         g_tr = gbdt.predict(X)

@@ -74,10 +74,16 @@ def _prepare_ashare_cache(panel: dict[str, Any]) -> dict[str, Any]:
                 rk20 = np.argsort(np.argsort(v20)).astype(np.float64)
                 fwd_20_rank[m, t] = (rk20 - rk20.mean()) / (rk20.std() + 1e-8)
 
+    dt_idx = pd.to_datetime(panel["dates"])
+    iso_cal = dt_idx.isocalendar()
+    iso_weeks = (iso_cal.year.values.astype(np.int32) * 100 + iso_cal.week.values.astype(np.int32))
+    ym_arr = [d[:7] for d in panel["dates"]]
+
     cache = {
         "ret_oo": ret_oo, "fwd_5": fwd_5, "fwd_rank": fwd_rank, "fwd_20_rank": fwd_20_rank,
         "limit_up": limit_up, "limit_down": limit_down,
         "bm_ret_oo": bm_ret_oo, "bm_ma60": bm_ma60, "cash_ret": cash_ret,
+        "iso_weeks": iso_weeks, "ym_arr": ym_arr,
         "rev_lowvol": -ret5 - vol20 * 10.0,
         "val_score": np.where(panel["pe"] > 0, 1.0 / np.clip(panel["pe"], 2, 300), 0.0) * 50.0 + np.where(panel["pb"] > 0, 1.0 / np.clip(panel["pb"], 0.2, 50), 0.0) * 10.0,
     }
@@ -85,18 +91,23 @@ def _prepare_ashare_cache(panel: dict[str, Any]) -> dict[str, Any]:
     return cache
 
 
-def fast_rank_icir_tensor(
-    score_t: torch.Tensor,
+def batch_score_3_tensor(
+    scores_b: torch.Tensor,
     panel: dict[str, Any],
     train_s: int,
     train_e: int,
-) -> float:
-    """Pure PyTorch GPU/CPU vectorized 0.30*5D + 0.70*20D RankICIR + rank autocorrelation bonus."""
+) -> torch.Tensor:
+    """100% loop-free batched GPU/CPU 0.30*5D + 0.70*20D RankICIR + rank autocorrelation ([U, N, T] -> [U])."""
+    u = scores_b.shape[0]
+    dev = scores_b.device
+    if u == 0:
+        return torch.empty(0, device=dev, dtype=torch.float32)
+
     cache = _prepare_ashare_cache(panel)
     end_safe = max(train_s + 25, train_e - 21)
-    dev = score_t.device
-    tkey = ("_icir_t", str(dev), int(train_s), int(end_safe))
-    tc = cache.get(tkey)
+    g_cache = panel.setdefault("_gpu_cache", {})
+    tkey = ("3", str(dev), int(train_s), int(end_safe))
+    tc = g_cache.get(tkey)
     if tc is None:
         sl = slice(train_s, end_safe, 2)
         m_np = panel["tradable_mask"][:, sl]
@@ -109,42 +120,42 @@ def fast_rank_icir_tensor(
         both = (m_sub[:, 1:] & m_sub[:, :-1]).to(torch.float32)
         both_cnt = both.sum(dim=0)
         tc = (m_sub, m_f, cnt, cnt.clamp(min=1.0), cnt_ok, f5, f20, both, both_cnt, both_cnt.clamp(min=1.0))
-        cache[tkey] = tc
+        g_cache[tkey] = tc
 
     m_sub, m_f, cnt, cnt_safe, cnt_ok, f5, f20, both, both_cnt, both_safe = tc
-    s = torch.nan_to_num(score_t[:, train_s:end_safe:2].to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    s_mean = (s * m_f).sum(dim=0, keepdim=True) / cnt_safe.unsqueeze(0)
-    s_var = (((s - s_mean) * m_f) ** 2).sum(dim=0) / cnt_safe
-    day_ok = cnt_ok & (s_var > 1e-12)
-    if int(day_ok.sum().item()) < 30:
-        return -5.0
+    m_f3 = m_f.unsqueeze(0)
+    cnt_s3 = cnt_safe.view(1, 1, -1)
+
+    s = torch.nan_to_num(scores_b[:, :, train_s:end_safe:2].to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    s_mean = (s * m_f3).sum(dim=1, keepdim=True) / cnt_s3
+    s_var = (((s - s_mean) * m_f3) ** 2).sum(dim=1) / cnt_safe.unsqueeze(0)  # [U, L]
+    day_ok = cnt_ok.unsqueeze(0) & (s_var > 1e-12)
+    day_ok_f = day_ok.to(torch.float32)
+    day_cnt = day_ok_f.sum(dim=1)
 
     rk = cs_rank(s, m_sub)
-    rk_mean = (rk * m_f).sum(dim=0, keepdim=True) / cnt_safe.unsqueeze(0)
-    rk_std = torch.sqrt((((rk - rk_mean) * m_f) ** 2).sum(dim=0, keepdim=True) / cnt_safe.unsqueeze(0) + 1e-12)
-    srk = ((rk - rk_mean) / (rk_std + 1e-8)) * m_f
+    rk_mean = (rk * m_f3).sum(dim=1, keepdim=True) / cnt_s3
+    rk_std = torch.sqrt((((rk - rk_mean) * m_f3) ** 2).sum(dim=1, keepdim=True) / cnt_s3 + 1e-12)
+    srk = ((rk - rk_mean) / (rk_std + 1e-8)) * m_f3
 
-    ic5 = (srk * f5).sum(dim=0) / cnt_safe
-    ic20 = (srk * f20).sum(dim=0) / cnt_safe
-    ics = (0.30 * ic5 + 0.70 * ic20)[day_ok]
-    mean_ic = float(ics.mean().item())
-    std_ic = float(ics.std(unbiased=False).item())
-    if not np.isfinite(mean_ic) or not np.isfinite(std_ic):
-        return -5.0
+    ic5 = (srk * f5.unsqueeze(0)).sum(dim=1) / cnt_safe.unsqueeze(0)
+    ic20 = (srk * f20.unsqueeze(0)).sum(dim=1) / cnt_safe.unsqueeze(0)
+    ics = (0.30 * ic5 + 0.70 * ic20) * day_ok_f
+    denom = day_cnt.clamp(min=1.0)
+    mean_ic = ics.sum(dim=1) / denom
+    var_ic = (((ics - mean_ic.unsqueeze(1)) * day_ok_f) ** 2).sum(dim=1) / denom
+    std_ic = torch.sqrt(var_ic.clamp(min=0.0))
 
-    pair_ok = day_ok[1:] & day_ok[:-1] & (both_cnt >= 10.0)
-    if bool(pair_ok.any().item()):
-        ac_all = (srk[:, 1:] * srk[:, :-1] * both).sum(dim=0) / both_safe
-        ac_bonus = float(ac_all[pair_ok].mean().item()) * 0.6
-    else:
-        ac_bonus = 0.0
+    pair_ok = day_ok[:, 1:] & day_ok[:, :-1] & (both_cnt.unsqueeze(0) >= 10.0)
+    pair_ok_f = pair_ok.to(torch.float32)
+    ac_all = (srk[:, :, 1:] * srk[:, :, :-1] * both.unsqueeze(0)).sum(dim=1) / both_safe.unsqueeze(0)
+    ac_bonus = (ac_all * pair_ok_f).sum(dim=1) / pair_ok_f.sum(dim=1).clamp(min=1.0) * 0.6
+    ac_bonus = torch.where(pair_ok_f.sum(dim=1) > 0.0, ac_bonus, torch.zeros_like(ac_bonus))
+
     icir = mean_ic / (std_ic + 1e-6)
-    return float(np.clip(mean_ic * 30.0 + icir * 2.5 + ac_bonus, -8.0, 12.0))
-
-
-def fast_rank_icir(score_mat: np.ndarray, panel: dict[str, Any], train_s: int, train_e: int) -> float:
-    """Blended 0.30*5D + 0.70*20D RankICIR + 5-day rank autocorrelation bonus (lowers turnover!)."""
-    return fast_rank_icir_tensor(torch.as_tensor(score_mat, dtype=torch.float32), panel, train_s, train_e)
+    sc = (mean_ic * 30.0 + icir * 2.5 + ac_bonus).clamp(-8.0, 12.0)
+    sc = torch.where(day_cnt >= 30.0, sc, torch.full_like(sc, -5.0))
+    return torch.nan_to_num(sc, nan=-5.0, posinf=12.0, neginf=-8.0)
 
 
 def compute_target_weights_3(
@@ -281,10 +292,9 @@ def simulate_ashare_portfolio(
                 if ta > 1e-9:
                     wt_arr[:] = wa / ta
 
-        # Step B: REBALANCE AT open[t] using sig_t = t - 1 close
-        iso = pd.Timestamp(dates[t]).isocalendar()
-        dt_w = int(iso[0]) * 100 + int(iso[1])
-        ym = dates[t][:7]
+        # Step B: REBALANCE AT open[t] using sig_t = t - 1 close (precomputed iso_weeks & ym_arr!)
+        dt_w = int(cache["iso_weeks"][t])
+        ym = cache["ym_arr"][t]
         is_new_week = (dt_w != last_week)
         is_new_month = (ym != last_ym)
         if is_new_week:

@@ -193,5 +193,6 @@ V1 为了严防偷看未来，把时间轴一刀切成静态三段：`2018–202
 * 已完成 `glossary.py`、`report_builder.py` 与 `dashboard/app.py`「V2 裁判配权与专家公式」透明化界面升级，以及 `tests/test_v2_phase2.py`（全套 **64 项单测全绿**）；
 * 全部 9 条专线均通过零未来函数探测（`max_diff_mutated_future == 0.0`），并已更新 `README.md` 完整 `v0.1.0` vs `v0.2.0` 盲测成绩单（含 `5A` / `5B` Colab L4 GPU 终训：`5A` 换手减半至 `9.1x`、夏普升至 `0.71`；`5B` 夏普升至 **`1.63`**、最大回撤降至 **`3.87%`**）。
 
-### Phase 3（可选数据纵深与基本面因子扩展）
-* 根据实盘/模拟盘关注重点，逐步为 `ashare_stocks`（历史沪深 300/中证 500 成分股 + 财务基本面）、`bond_duration`（期限利差 + 真实久期）和 `cb_enhance`（下修/纯债指标）接入更深层数据源，持续迭代精度。
+### Phase 3（算力重构 ✅ 已完成 · 数据纵深扩展待按需推进）
+* **Colab CUDA GPU 专属高吞吐训练管道（已完成）**：彻底删除本地 CPU 训练回退与旧版单公式 CPU RL 评分器；引入融合多策略 `BatchedAlphaGPTGenerator`（含 `bf16` AMP 与独立策略梯度）、DAG 去重缓存批量 `RPNStackVM.execute_batch`、全部 9 条纯 PyTorch 批量 GPU 评分器（`batch_score_*_tensor`）与最长任务优先自动并发（L4 / A100 最高 9 线同时跑 + `nvidia-smi` 实时监控）。
+* **后续数据纵深（可选）**：根据实盘/模拟盘关注重点，逐步为 `ashare_stocks`（历史沪深 300/中证 500 成分股 + 财务基本面）、`bond_duration`（期限利差 + 真实久期）和 `cb_enhance`（下修/纯债指标）接入更深层数据源，持续迭代精度。
