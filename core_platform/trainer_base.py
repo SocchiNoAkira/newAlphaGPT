@@ -230,6 +230,8 @@ def train_rl_population_gpu(
     rng = seed_everything(seed_list[0])
     f_len = int(tcfg["formula_len"])
     bs = max(int(tcfg.get("batch_size", 128)), int(profile["batch_size_per_seed"]))
+    if int(profile["active_workers"]) >= 6 and float(profile["vram_gb"]) < 35.0 and p_cnt >= 4:
+        bs = min(bs, max(128, 960 // p_cnt))
     cache_max = int(profile["subexpr_cache_max"])
     use_bf16 = bool(profile["use_bf16"])
 

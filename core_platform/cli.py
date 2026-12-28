@@ -167,7 +167,7 @@ def main() -> None:
     p_train.add_argument("--track", type=str, default="")
     p_train.add_argument("--all", action="store_true", help="并行训练全部 9 条专线")
     p_train.add_argument("--seed", type=int, default=42)
-    p_train.add_argument("--seeds", type=int, default=3, help="融合多策略种子数量（默认3）")
+    p_train.add_argument("--seeds", type=int, default=5, help="融合多策略种子数量（默认5）")
     p_train.add_argument("--steps", type=int, default=0, help="覆盖训练步数（0=用专线默认值）")
     p_train.add_argument("--device", type=_cuda_device_arg, default="cuda", help="仅允许 cuda / cuda:<idx>（已彻底禁用 CPU 训练）")
     p_train.add_argument("--parallel-tracks", type=int, default=0, help="并行专线数（0=按显存与内存自动拉满，L4/A100 可达 9 线同时跑）")

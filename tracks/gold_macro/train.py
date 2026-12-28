@@ -12,8 +12,11 @@ from core_platform.core_utils.causal import assert_no_lookahead
 from core_platform.core_utils.v2_engine import (
     ContestantB1DModel,
     blend_contestant_scores_1d,
+    blend_target_weights_1d,
     build_expanding_oos_schedule,
     build_live_fit_spec,
+    compute_fold_ew_nav,
+    compute_fold_excess_ir,
     compute_forward_1d_target,
     compute_prior_score_2,
     compute_referee_weights,
@@ -21,6 +24,7 @@ from core_platform.core_utils.v2_engine import (
 from core_platform.core_utils.validation import (
     compute_wf_objective,
     evaluate_deployment_gate,
+    evaluate_nested_a_oof,
     select_diverse_ensemble,
 )
 from core_platform.core_utils.vm_core import RPNStackVM, decode_rpn, explain_formula_cn, strip_eos, tokens_to_rpn_str
@@ -33,9 +37,11 @@ from core_platform.trainer_base import (
     train_rl_population_gpu,
 )
 from tracks.gold_macro.backtest import (
+    _prepare_gold_cache,
     batch_score_gold_tensor,
     compute_baselines,
     compute_zero_ai_shell_weights,
+    score_to_target_weights,
     simulate_gold_timing,
 )
 from tracks.gold_macro.data_fetcher import load_aligned_panel
@@ -96,7 +102,9 @@ def run_training(
     feat_dev = feat_t.to(dev, non_blocking=True)
     mask_dev = mask_t.to(dev, non_blocking=True)
     feat_np = feat_t.detach().cpu().numpy()
-    target_1d, valid_tmask_1d = compute_forward_1d_target(panel["gold_hfq_open"], horizon=10)
+    target_1d, valid_tmask_1d = compute_forward_1d_target(
+        panel["gold_hfq_open"], horizons=(5, 10, 20), weights=(0.20, 0.45, 0.35),
+    )
 
     sp = cfg["splits"]
     tr_s, tr_e = date_idx(dates, sp["train_start"]), date_idx(dates, sp["train_end"], True)
@@ -108,7 +116,7 @@ def run_training(
     live_spec = build_live_fit_spec(dates, sp["train_start"], purge_days=purge_days, n_internal_folds=3)
 
     tcfg = dict(cfg["training"])
-    steps = steps_override if steps_override else 18
+    steps = steps_override if steps_override else 30
     seeds = [seed + i * 983 for i in range(max(1, n_seeds))]
     vm = RPNStackVM(VOCAB_2)
     subexpr_cache: dict[tuple, torch.Tensor] = {}
@@ -199,32 +207,49 @@ def run_training(
                 pooled_cands.append(item)
 
             if capture_seed_runs:
-                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.10, eval_cache=wf_eval_cache)
+                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.88, max_score_corr=0.72, min_val_sharpe=0.10, eval_cache=wf_eval_cache, cross_seed_bagging=True)
                 seed_runs_out.append({"seed": sd, "wf_score": sd_ev["wf_score"], "val_sharpe": sd_ev["mean_sharpe"], "ensemble_size": len(sd_ch)})
 
-        chosen_a, ev_a = select_diverse_ensemble(pooled_cands, wf_eval_fn, _combine_mats, None, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.15, eval_cache=wf_eval_cache)
+        bm_fold_navs = [compute_fold_ew_nav(panel["gold_hfq_open"], None, fd["val_s"], fd["val_e"]) for fd in in_folds]
+
+        def _sim_one_2(mat: np.ndarray, fd: dict[str, Any]) -> dict[str, Any]:
+            arr = mat[0] if mat.ndim == 2 else mat
+            return simulate_gold_timing(arr, panel, fd["val_s"], fd["val_e"], min_hold_days=win_mh)
+
+        chosen_a, ev_a, nested_a_sharpes, nested_a_excess_irs = evaluate_nested_a_oof(
+            pooled_cands, in_folds, _sim_one_2,
+            _combine_mats, None, wf_s_in, wf_e_in,
+            wf_obj_kwargs={"to_cap": 12.0, "to_pen": 0.05, "dom_cap": 0.98},
+            select_kwargs={"max_size": 5, "min_size": 3, "max_ret_corr": 0.88, "max_score_corr": 0.72, "min_val_sharpe": 0.15},
+            bm_fold_navs=bm_fold_navs,
+        )
         vec_a = _combine_scores_1d([x["mat"][0] for x in chosen_a]) if chosen_a else prior_1d.copy()
 
         b_oof_sharpes: list[float] = []
-        for fd in in_folds:
-            mb_f = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fd["train_s"], fd["train_e"], FEATURE_NAMES_2, purge_days=12, seed=seed, device=dev)
+        b_oof_excess_irs: list[float] = []
+        for j_fd, fd in enumerate(in_folds):
+            mb_f = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fd["train_s"], fd["train_e"], FEATURE_NAMES_2, purge_days=21, seed=seed, device=dev, n_bags=3)
             pb_f = mb_f.predict_1d(feat_np)
-            sb_f = simulate_gold_timing(pb_f, panel, fd["val_s"], fd["val_e"], min_hold_days=win_mh)
+            sb_f = _sim_one_2(pb_f, fd)
             b_oof_sharpes.append(float(sb_f["metrics"].sharpe))
-        model_b = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fit_s, fit_e, FEATURE_NAMES_2, purge_days=12, seed=seed, device=dev)
+            b_oof_excess_irs.append(compute_fold_excess_ir(sb_f["nav"], bm_fold_navs[j_fd]))
+        model_b = ContestantB1DModel.fit(feat_np, target_1d, valid_tmask_1d, fit_s, fit_e, FEATURE_NAMES_2, purge_days=21, seed=seed, device=dev, n_bags=3)
         vec_b = model_b.predict_1d(feat_np)
 
-        c_oof_sharpes = [
-            float(simulate_gold_timing(prior_1d, panel, fd["val_s"], fd["val_e"], min_hold_days=win_mh)["metrics"].sharpe)
-            for fd in in_folds
-        ]
-        a_oof_sharpes = [float(x) for x in ev_a.get("fold_sharpes", [])]
+        c_oof_sharpes, c_oof_excess_irs = [], []
+        for j_fd, fd in enumerate(in_folds):
+            sc_f = _sim_one_2(prior_1d, fd)
+            c_oof_sharpes.append(float(sc_f["metrics"].sharpe))
+            c_oof_excess_irs.append(compute_fold_excess_ir(sc_f["nav"], bm_fold_navs[j_fd]))
 
         referee = compute_referee_weights(
-            {"A": a_oof_sharpes, "B": b_oof_sharpes, "C": c_oof_sharpes},
+            {"A": nested_a_sharpes, "B": b_oof_sharpes, "C": c_oof_sharpes},
             prior_weights=(0.15, 0.25, 0.60), beta=1.5, shrink=0.35, max_weight=0.65, c_soft_floor=-0.10,
+            oof_excess_ir_by_contestant={"A": nested_a_excess_irs, "B": b_oof_excess_irs, "C": c_oof_excess_irs},
+            excess_weight=0.40, knockout_floor=-0.25,
+            max_weight_by_contestant={"A": 0.45, "B": 0.55, "C": 0.65}, min_diversification_floor=0.15,
         )
-        print(f"  [2-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} -> W={referee['weights']}")
+        print(f"  [2-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} | eIR={referee['oof_mean_excess_ir']} -> W={referee['weights']}")
         return {
             "chosen_a": chosen_a, "ev_a": ev_a, "vec_a": vec_a,
             "model_b": model_b, "vec_b": vec_b,
@@ -232,7 +257,22 @@ def run_training(
             "seed_runs": seed_runs_out, "arch_info": arch_info_out,
         }
 
+    # P0-1: exposure-level blending eliminates double short-window z-scoring of gold trends
+    cache_g = _prepare_gold_cache(panel)
+    rules_g = cfg["rules"]
+    w_kw = {
+        "target_vol": float(rules_g["target_vol"]),
+        "jump_cap": float(rules_g["overnight_jump_cap"]),
+        "min_hold_days": win_mh,
+        "gc": panel["gold_hfq_close"],
+        "ma60": cache_g["ma60"],
+    }
+
+    def _to_exp(vec: np.ndarray) -> np.ndarray:
+        return score_to_target_weights(vec, cache_g["vol20"], cache_g["us_gc_ret"], **w_kw)
+
     stitched_a, stitched_b, stitched_c, stitched_v2 = prior_1d.copy(), prior_1d.copy(), prior_1d.copy(), prior_1d.copy()
+    stitched_w_v2 = _to_exp(prior_1d).copy()
     referee_history: list[dict[str, Any]] = []
     first_fit: dict[str, Any] | None = None
 
@@ -245,29 +285,41 @@ def run_training(
         stitched_a[ts_y : te_y + 1] = res_y["vec_a"][ts_y : te_y + 1]
         stitched_b[ts_y : te_y + 1] = res_y["vec_b"][ts_y : te_y + 1]
         stitched_c[ts_y : te_y + 1] = res_y["vec_c"][ts_y : te_y + 1]
-        blend_y = blend_contestant_scores_1d({"A": res_y["vec_a"], "B": res_y["vec_b"], "C": res_y["vec_c"]}, res_y["referee"]["weights"])
+        blend_y = blend_contestant_scores_1d({"A": res_y["vec_a"], "B": res_y["vec_b"], "C": res_y["vec_c"]}, res_y["referee"]["weights"], window=250)
         stitched_v2[ts_y : te_y + 1] = blend_y[ts_y : te_y + 1]
+        w_blend_y = blend_target_weights_1d(
+            {"A": _to_exp(res_y["vec_a"]), "B": _to_exp(res_y["vec_b"]), "C": _to_exp(res_y["vec_c"])},
+            res_y["referee"]["weights"],
+        )
+        stitched_w_v2[ts_y : te_y + 1] = w_blend_y[ts_y : te_y + 1]
         referee_history.append({
             "oos_year": spec["year"], "fit_end_date": spec["fit_end_date"],
             "test_range": f"{spec['test_start_date']}~{spec['test_end_date']}",
             "weights": res_y["referee"]["weights"], "oof_mean_sharpes": res_y["referee"]["oof_mean_sharpes"],
+            "oof_mean_excess_ir": res_y["referee"].get("oof_mean_excess_ir"),
+            "nested_a_oof_sharpes": res_y["referee"]["oof_mean_sharpes"]["A"],
             "ensemble_a_size": len(res_y["chosen_a"]),
         })
 
     live_res = _fit_one_window(live_spec, "LIVE", capture_seed_runs=False)
     assert first_fit is not None
-    pre24_blend = blend_contestant_scores_1d({"A": first_fit["vec_a"], "B": first_fit["vec_b"], "C": first_fit["vec_c"]}, first_fit["referee"]["weights"])
+    pre24_blend = blend_contestant_scores_1d({"A": first_fit["vec_a"], "B": first_fit["vec_b"], "C": first_fit["vec_c"]}, first_fit["referee"]["weights"], window=250)
+    pre24_w_v2 = blend_target_weights_1d(
+        {"A": _to_exp(first_fit["vec_a"]), "B": _to_exp(first_fit["vec_b"]), "C": _to_exp(first_fit["vec_c"])},
+        first_fit["referee"]["weights"],
+    )
     stitched_a[:te_s] = first_fit["vec_a"][:te_s]
     stitched_b[:te_s] = first_fit["vec_b"][:te_s]
     stitched_c[:te_s] = first_fit["vec_c"][:te_s]
     stitched_v2[:te_s] = pre24_blend[:te_s]
+    stitched_w_v2[:te_s] = pre24_w_v2[:te_s]
 
     # Gate strictly vs Same-Shell Zero-AI Baseline (MA60 + identical vol target!)
     shell_wt = compute_zero_ai_shell_weights(panel)
     dummy = np.zeros(len(dates))
     bl_fm, wf_v2_fm, bl_det = [], [], []
     for fd in pre24_folds:
-        sv = simulate_gold_timing(pre24_blend, panel, fd["val_s"], fd["val_e"], min_hold_days=win_mh)
+        sv = simulate_gold_timing(dummy, panel, fd["val_s"], fd["val_e"], min_hold_days=win_mh, direct_weights=pre24_w_v2)
         sb = simulate_gold_timing(dummy, panel, fd["val_s"], fd["val_e"], direct_weights=shell_wt)
         wf_v2_fm.append(sv["metrics"].to_dict())
         bl_fm.append(sb["metrics"].to_dict())
@@ -278,11 +330,11 @@ def run_training(
     gate = evaluate_deployment_gate(wf_v2, wf_bl, first_fit["seed_runs"], min_wf_sharpe=0.25, research_only=False)
     print(f"  [2-V2 Gate] {gate['label']} | {gate['reason']}")
 
-    sim_full = simulate_gold_timing(stitched_v2, panel, tr_s, te_e, min_hold_days=win_mh, record_trades=True, label="AlphaGPT-V2三选手")
-    sim_train = simulate_gold_timing(stitched_v2, panel, tr_s, tr_e, min_hold_days=win_mh, label="AlphaGPT-V2三选手")
-    sim_val = simulate_gold_timing(stitched_v2, panel, va_s, va_e, min_hold_days=win_mh, label="AlphaGPT-V2三选手")
-    sim_test = simulate_gold_timing(stitched_v2, panel, te_s, te_e, min_hold_days=win_mh, label="AlphaGPT-V2三选手")
-    sim_zero_test = simulate_gold_timing(stitched_v2, panel, te_s, te_e, fee_rate_override=0.0, min_hold_days=win_mh, label="AlphaGPT-V2三选手")
+    sim_full = simulate_gold_timing(dummy, panel, tr_s, te_e, min_hold_days=win_mh, record_trades=True, label="AlphaGPT-V2三选手", direct_weights=stitched_w_v2)
+    sim_train = simulate_gold_timing(dummy, panel, tr_s, tr_e, min_hold_days=win_mh, label="AlphaGPT-V2三选手", direct_weights=stitched_w_v2)
+    sim_val = simulate_gold_timing(dummy, panel, va_s, va_e, min_hold_days=win_mh, label="AlphaGPT-V2三选手", direct_weights=stitched_w_v2)
+    sim_test = simulate_gold_timing(dummy, panel, te_s, te_e, min_hold_days=win_mh, label="AlphaGPT-V2三选手", direct_weights=stitched_w_v2)
+    sim_zero_test = simulate_gold_timing(dummy, panel, te_s, te_e, fee_rate_override=0.0, min_hold_days=win_mh, label="AlphaGPT-V2三选手", direct_weights=stitched_w_v2)
 
     sim_te_a = simulate_gold_timing(stitched_a, panel, te_s, te_e, min_hold_days=win_mh, label="选手A:短公式RL(OOS)")
     sim_te_b = simulate_gold_timing(stitched_b, panel, te_s, te_e, min_hold_days=win_mh, label="选手B:Ridge+GBDT(OOS)")

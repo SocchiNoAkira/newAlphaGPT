@@ -8,6 +8,7 @@ from core_platform.contracts import CandidateScore, MarketRules, TrackSignal
 from core_platform.core_utils.v2_engine import (
     ContestantB1DModel,
     blend_contestant_scores_1d,
+    blend_target_weights_1d,
     compute_prior_score_2,
 )
 from core_platform.core_utils.vm_core import RPNStackVM
@@ -31,6 +32,8 @@ def generate_signal(offline_only: bool = True) -> TrackSignal:
 
     v2_mod = deployed.get("v2_model")
     referee_info = None
+    cache = _prepare_gold_cache(panel)
+    rules = cfg["rules"]
     if v2_mod:
         feat_np = feat_t.detach().cpu().numpy()
         arrs_a = [vm.execute(f["tokens"], feat_t, tradable_mask=mask_t)[0].detach().cpu().numpy() for f in v2_mod["contestant_a_formulas"]]
@@ -39,20 +42,28 @@ def generate_signal(offline_only: bool = True) -> TrackSignal:
         score_b = model_b.predict_1d(feat_np)
         score_c = compute_prior_score_2(feat_np, FEATURE_NAMES_2)
         referee_info = v2_mod["referee"]
-        ens_1d = blend_contestant_scores_1d({"A": score_a, "B": score_b, "C": score_c}, referee_info["weights"])
         win_mh = int(v2_mod.get("winning_min_hold_days", run_meta.get("winning_min_hold_days", 5)))
+        w_kw = {
+            "target_vol": float(rules["target_vol"]),
+            "jump_cap": float(rules["overnight_jump_cap"]),
+            "min_hold_days": win_mh,
+            "gc": panel["gold_hfq_close"],
+            "ma60": cache["ma60"],
+        }
+        w_a = score_to_target_weights(score_a, cache["vol20"], cache["us_gc_ret"], **w_kw)
+        w_b = score_to_target_weights(score_b, cache["vol20"], cache["us_gc_ret"], **w_kw)
+        w_c = score_to_target_weights(score_c, cache["vol20"], cache["us_gc_ret"], **w_kw)
+        w_arr = blend_target_weights_1d({"A": w_a, "B": w_b, "C": w_c}, referee_info["weights"])
+        ens_1d = blend_contestant_scores_1d({"A": score_a, "B": score_b, "C": score_c}, referee_info["weights"], window=250)
     else:
         ens_1d = _combine_scores_1d([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t)[0].detach().numpy() for f in formulas])
         win_mh = int(run_meta.get("winning_min_hold_days", 5))
-
-    cache = _prepare_gold_cache(panel)
-    rules = cfg["rules"]
-    w_arr = score_to_target_weights(
-        ens_1d, cache["vol20"], cache["us_gc_ret"],
-        target_vol=float(rules["target_vol"]), jump_cap=float(rules["overnight_jump_cap"]),
-        min_hold_days=win_mh,
-        gc=panel["gold_hfq_close"], ma60=cache["ma60"],
-    )
+        w_arr = score_to_target_weights(
+            ens_1d, cache["vol20"], cache["us_gc_ret"],
+            target_vol=float(rules["target_vol"]), jump_cap=float(rules["overnight_jump_cap"]),
+            min_hold_days=win_mh,
+            gc=panel["gold_hfq_close"], ma60=cache["ma60"],
+        )
 
     t = len(panel["dates"]) - 1
     gw = round(float(w_arr[t]), 4)

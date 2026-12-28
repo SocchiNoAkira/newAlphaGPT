@@ -16,6 +16,8 @@ from core_platform.core_utils.v2_engine import (
     blend_contestant_scores,
     build_expanding_oos_schedule,
     build_live_fit_spec,
+    compute_fold_ew_nav,
+    compute_fold_excess_ir,
     compute_forward_rank_target,
     compute_prior_score_1b,
     compute_referee_weights,
@@ -23,6 +25,7 @@ from core_platform.core_utils.v2_engine import (
 from core_platform.core_utils.validation import (
     compute_wf_objective,
     evaluate_deployment_gate,
+    evaluate_nested_a_oof,
     rank_average_scores,
     select_diverse_ensemble,
 )
@@ -94,7 +97,7 @@ def run_training(
     feat_np = feat_t.detach().cpu().numpy()
     sector_mask_np = _sector_only_mask(panel)
     hfq_open_np = panel["hfq_open"].values.T.astype(np.float64)
-    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, sector_mask_np, horizons=(10,), weights=(1.0,))
+    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, sector_mask_np, horizons=(5, 10, 20), weights=(0.25, 0.45, 0.30))
 
     sp = cfg["splits"]
     tr_s, tr_e = date_idx(dates, sp["train_start"]), date_idx(dates, sp["train_end"], is_end=True)
@@ -106,7 +109,7 @@ def run_training(
     live_spec = build_live_fit_spec(dates, sp["train_start"], purge_days=purge_days, n_internal_folds=3)
 
     tcfg = dict(cfg["training"])
-    steps = steps_override if steps_override else 18
+    steps = steps_override if steps_override else 35
     seeds = [seed + i * 983 for i in range(max(1, n_seeds))]
     vm = RPNStackVM(VOCAB_1B)
     subexpr_cache: dict[tuple, torch.Tensor] = {}
@@ -199,38 +202,51 @@ def run_training(
             if capture_seed_runs:
                 sd_ch, sd_ev = select_diverse_ensemble(
                     sd_cands, wf_eval_fn, lambda ms: _rank_avg(ms, sector_mask_np),
-                    sector_mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.05,
-                    eval_cache=wf_eval_cache,
+                    sector_mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.80, max_score_corr=0.72, min_val_sharpe=0.05,
+                    eval_cache=wf_eval_cache, cross_seed_bagging=True,
                 )
                 seed_runs_out.append({"seed": sd, "wf_score": sd_ev["wf_score"], "val_sharpe": sd_ev["mean_sharpe"], "ensemble_size": len(sd_ch)})
 
-        chosen_a, ev_a = select_diverse_ensemble(
-            pooled_cands, wf_eval_fn, lambda ms: _rank_avg(ms, sector_mask_np),
-            sector_mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.10,
-            eval_cache=wf_eval_cache,
+        bm_fold_navs = [compute_fold_ew_nav(hfq_open_np, sector_mask_np, fd["val_s"], fd["val_e"]) for fd in in_folds]
+
+        def _sim_one_1b(mat: np.ndarray, fd: dict[str, Any]) -> dict[str, Any]:
+            return simulate_sector_rotation(mat, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+
+        chosen_a, ev_a, nested_a_sharpes, nested_a_excess_irs = evaluate_nested_a_oof(
+            pooled_cands, in_folds, _sim_one_1b,
+            lambda ms: _rank_avg(ms, sector_mask_np),
+            sector_mask_np, wf_s_in, wf_e_in,
+            wf_obj_kwargs={"to_cap": 12.0, "to_pen": 0.05, "dom_cap": 0.70},
+            select_kwargs={"max_size": 5, "min_size": 3, "max_ret_corr": 0.80, "max_score_corr": 0.72, "min_val_sharpe": 0.10},
+            bm_fold_navs=bm_fold_navs,
         )
         mat_a = _rank_avg([x["mat"] for x in chosen_a], sector_mask_np) if chosen_a else prior_mat.copy()
 
         b_oof_sharpes: list[float] = []
-        for fd in in_folds:
-            mb_f = ContestantBModel.fit(feat_np, sector_mask_np, target_np, valid_tmask, fd["train_s"], fd["train_e"], FEATURE_NAMES, purge_days=12, seed=seed, device=dev)
+        b_oof_excess_irs: list[float] = []
+        for j_fd, fd in enumerate(in_folds):
+            mb_f = ContestantBModel.fit(feat_np, sector_mask_np, target_np, valid_tmask, fd["train_s"], fd["train_e"], FEATURE_NAMES, purge_days=21, seed=seed, device=dev, n_bags=3)
             pb_f = mb_f.predict_rank_matrix(feat_np, sector_mask_np)
-            sb_f = simulate_sector_rotation(pb_f, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+            sb_f = _sim_one_1b(pb_f, fd)
             b_oof_sharpes.append(float(sb_f["metrics"].sharpe))
-        model_b = ContestantBModel.fit(feat_np, sector_mask_np, target_np, valid_tmask, fit_s, fit_e, FEATURE_NAMES, purge_days=12, seed=seed, device=dev)
+            b_oof_excess_irs.append(compute_fold_excess_ir(sb_f["nav"], bm_fold_navs[j_fd]))
+        model_b = ContestantBModel.fit(feat_np, sector_mask_np, target_np, valid_tmask, fit_s, fit_e, FEATURE_NAMES, purge_days=21, seed=seed, device=dev, n_bags=3)
         mat_b = model_b.predict_rank_matrix(feat_np, sector_mask_np)
 
-        c_oof_sharpes = [
-            float(simulate_sector_rotation(prior_mat, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)["metrics"].sharpe)
-            for fd in in_folds
-        ]
-        a_oof_sharpes = [float(x) for x in ev_a.get("fold_sharpes", [])]
+        c_oof_sharpes, c_oof_excess_irs = [], []
+        for j_fd, fd in enumerate(in_folds):
+            sc_f = _sim_one_1b(prior_mat, fd)
+            c_oof_sharpes.append(float(sc_f["metrics"].sharpe))
+            c_oof_excess_irs.append(compute_fold_excess_ir(sc_f["nav"], bm_fold_navs[j_fd]))
 
         referee = compute_referee_weights(
-            {"A": a_oof_sharpes, "B": b_oof_sharpes, "C": c_oof_sharpes},
+            {"A": nested_a_sharpes, "B": b_oof_sharpes, "C": c_oof_sharpes},
             prior_weights=(0.15, 0.25, 0.60), beta=1.5, shrink=0.35, max_weight=0.65, c_soft_floor=-0.10,
+            oof_excess_ir_by_contestant={"A": nested_a_excess_irs, "B": b_oof_excess_irs, "C": c_oof_excess_irs},
+            excess_weight=0.40, knockout_floor=-0.25,
+            max_weight_by_contestant={"A": 0.45, "B": 0.55, "C": 0.65}, min_diversification_floor=0.15,
         )
-        print(f"  [1B-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} -> W={referee['weights']}")
+        print(f"  [1B-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} | eIR={referee['oof_mean_excess_ir']} -> W={referee['weights']}")
         return {
             "chosen_a": chosen_a, "ev_a": ev_a, "mat_a": mat_a,
             "model_b": model_b, "mat_b": mat_b,
@@ -257,6 +273,8 @@ def run_training(
             "oos_year": spec["year"], "fit_end_date": spec["fit_end_date"],
             "test_range": f"{spec['test_start_date']}~{spec['test_end_date']}",
             "weights": res_y["referee"]["weights"], "oof_mean_sharpes": res_y["referee"]["oof_mean_sharpes"],
+            "oof_mean_excess_ir": res_y["referee"].get("oof_mean_excess_ir"),
+            "nested_a_oof_sharpes": res_y["referee"]["oof_mean_sharpes"]["A"],
             "ensemble_a_size": len(res_y["chosen_a"]),
         })
 

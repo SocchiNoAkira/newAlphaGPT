@@ -112,7 +112,22 @@ def batch_score_4b_tensor(
     ac_bonus = torch.where(pair_ok_f.sum(dim=1) > 0.0, ac_bonus, torch.zeros_like(ac_bonus))
 
     icir = mean_ic / (std_ic + 1e-6)
-    sc = (mean_ic * 30.0 + icir * 2.5 + ac_bonus).clamp(-8.0, 12.0)
+    # Worst-segment IC stability penalty (3 contiguous segments, pure GPU, zero loops)
+    n_cols = int(ics.shape[1])
+    if n_cols >= 30:
+        seg_l = n_cols // 3
+        seg_ics = []
+        for si in range(3):
+            s0_i = si * seg_l
+            s1_i = n_cols if si == 2 else (si + 1) * seg_l
+            d_si = day_ok_f[:, s0_i:s1_i].sum(dim=1)
+            m_si = ics[:, s0_i:s1_i].sum(dim=1) / d_si.clamp(min=1.0)
+            seg_ics.append(torch.where(d_si >= 8.0, m_si, mean_ic))
+        min_seg_ic = torch.stack(seg_ics, dim=1).min(dim=1).values
+        stab_term = min_seg_ic.clamp(max=0.05) * 8.0
+    else:
+        stab_term = torch.zeros_like(mean_ic)
+    sc = (mean_ic * 30.0 + icir * 2.5 + ac_bonus + stab_term).clamp(-8.0, 12.0)
     sc = torch.where(day_cnt >= 25.0, sc, torch.full_like(sc, -5.0))
     return torch.nan_to_num(sc, nan=-5.0, posinf=12.0, neginf=-8.0)
 

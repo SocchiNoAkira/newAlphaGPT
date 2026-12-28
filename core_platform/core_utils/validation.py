@@ -240,13 +240,15 @@ def select_diverse_ensemble(
     degrade_tol: float = 0.01,
     min_cs_std: float = 1e-4,
     eval_cache: dict[tuple[int, ...], dict[str, Any]] | None = None,
+    cross_seed_bagging: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Anti-clone greedy forward-stepwise Walk-Forward ensemble builder.
     Each candidate dict must have: `tokens`, `arch`, `train_score`, `mat`.
     Never accepts a constant-output formula or a clone, and guards against WF degradation!
+    When `cross_seed_bagging=True`, interleaves top candidates across independent seeds to
+    reduce single-formula selection variance while keeping signal-clone checks strict.
     """
     evaluated: list[dict[str, Any]] = []
-    non_const: list[dict[str, Any]] = []
     seen: set[tuple[int, ...]] = set()
     for cand in candidates:
         key = tuple(int(x) for x in cand["tokens"])
@@ -256,7 +258,6 @@ def select_diverse_ensemble(
         cs_s = _mean_cs_std(cand["mat"], mask_np, wf_s, wf_e)
         if cs_s < min_cs_std:
             continue
-        non_const.append(cand)
         if eval_cache is not None and key in eval_cache:
             ev = eval_cache[key]
         else:
@@ -279,7 +280,19 @@ def select_diverse_ensemble(
     evaluated.sort(key=lambda x: (x["wf_score"], x["mean_sharpe"]), reverse=True)
     passing = [c for c in evaluated if c["mean_sharpe"] >= min_val_sharpe]
     quality_ok = len(passing) > 0
-    if min_size > 1:
+    if cross_seed_bagging:
+        # Interleave top candidates across distinct seeds starting from overall best
+        by_seed: dict[Any, list[dict[str, Any]]] = {}
+        for c in evaluated:
+            by_seed.setdefault(c.get("seed", 0), []).append(c)
+        seed_order = sorted(by_seed.keys(), key=lambda sd: (by_seed[sd][0]["wf_score"], by_seed[sd][0]["mean_sharpe"]), reverse=True)
+        pool: list[dict[str, Any]] = []
+        max_len = max(len(v) for v in by_seed.values())
+        for r_i in range(max_len):
+            for sd in seed_order:
+                if r_i < len(by_seed[sd]):
+                    pool.append(by_seed[sd][r_i])
+    elif min_size > 1:
         pos_pool = [c for c in evaluated if c["mean_sharpe"] > 0.0]
         pool = pos_pool if len(pos_pool) >= min_size else (passing if passing else evaluated)
     else:
@@ -292,6 +305,9 @@ def select_diverse_ensemble(
     for cand in pool[1:]:
         if len(chosen) >= max_size:
             break
+        if cross_seed_bagging and len(chosen) < min_size:
+            if not (cand["mean_sharpe"] > -0.10 or cand["mean_sharpe"] >= chosen[0]["mean_sharpe"] - 0.50):
+                continue
         # Reject return-series or score-matrix clones (including negated clones via abs!)
         is_clone = False
         for prev in chosen:
@@ -311,7 +327,10 @@ def select_diverse_ensemble(
 
         trial_mat = combine_fn([x["mat"] for x in chosen] + [cand["mat"]])
         trial_eval = eval_wf_fn(trial_mat)
-        tol = 0.15 if (len(chosen) < min_size and cand["mean_sharpe"] > 0.0) else degrade_tol
+        if cross_seed_bagging:
+            tol = max(0.35, 0.25 * abs(best_wf)) if len(chosen) < min_size else max(degrade_tol, 0.03)
+        else:
+            tol = 0.15 if (len(chosen) < min_size and cand["mean_sharpe"] > 0.0) else degrade_tol
         if float(trial_eval["wf_score"]) >= best_wf - tol:
             chosen.append(cand)
             cur_eval = trial_eval
@@ -320,6 +339,110 @@ def select_diverse_ensemble(
 
     cur_eval["quality_gate_passed"] = quality_ok
     return chosen, cur_eval
+
+
+def evaluate_nested_a_oof(
+    pooled_cands: list[dict[str, Any]],
+    in_folds: list[dict[str, Any]],
+    sim_single_fold_fn: Callable[[np.ndarray, dict[str, Any]], dict[str, Any]],
+    combine_fn: Callable[[list[np.ndarray]], np.ndarray],
+    mask_np: np.ndarray | None,
+    wf_s: int,
+    wf_e: int,
+    wf_obj_kwargs: dict[str, Any],
+    select_kwargs: dict[str, Any],
+    bm_fold_navs: list[Any] | None = None,
+    min_cs_std: float = 1e-4,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[float], list[float]]:
+    """True nested leave-one-fold-out OOF evaluation for Contestant A.
+
+    Precomputes each unique non-constant candidate's per-fold simulation ONCE, then for
+    every held-out fold `j`, selects a cross-seed ensemble using ONLY the other K-1 folds
+    and measures its blind Sharpe (and excess IR) on fold `j`. Zero fold-j selection bias!
+    """
+    from core_platform.core_utils.v2_engine import compute_fold_excess_ir
+
+    k_folds = len(in_folds)
+    cand_fold_sim: dict[tuple[int, ...], list[dict[str, Any]]] = {}
+    for cand in pooled_cands:
+        key = tuple(int(x) for x in cand["tokens"])
+        if key in cand_fold_sim:
+            continue
+        if _mean_cs_std(cand["mat"], mask_np, wf_s, wf_e) < min_cs_std:
+            continue
+        cand_fold_sim[key] = [sim_single_fold_fn(cand["mat"], fd) for fd in in_folds]
+
+    def _agg_from_sims(sims: list[dict[str, Any]], folds_sub: list[dict[str, Any]]) -> dict[str, Any]:
+        f_metrics, f_details, rets_parts = [], [], []
+        for sv, fd in zip(sims, folds_sub):
+            md = sv["metrics"].to_dict()
+            f_metrics.append(md)
+            f_details.append({
+                "name": fd["name"],
+                "val_range": f"{fd['val_start_date']}~{fd['val_end_date']}",
+                "ai_return": md["total_return"],
+                "ai_sharpe": md["sharpe"],
+                "ai_turnover": md["ann_turnover"],
+            })
+            rets_parts.append(sv["nav"].pct_change().fillna(0.0).values)
+        agg = compute_wf_objective(f_metrics, **wf_obj_kwargs)
+        agg["fold_details"] = f_details
+        agg["val_metrics"] = f_metrics[-1] if f_metrics else {}
+        agg["val_rets"] = np.concatenate(rets_parts) if rets_parts else np.array([])
+        return agg
+
+    def _make_subset_eval(idxs: list[int]) -> tuple[Callable[[np.ndarray], dict[str, Any]], dict[tuple[int, ...], dict[str, Any]]]:
+        folds_sub = [in_folds[i] for i in idxs]
+        ec: dict[tuple[int, ...], dict[str, Any]] = {}
+        for key, sims in cand_fold_sim.items():
+            ec[key] = _agg_from_sims([sims[i] for i in idxs], folds_sub)
+
+        def _eval_mat(mat: np.ndarray) -> dict[str, Any]:
+            return _agg_from_sims([sim_single_fold_fn(mat, in_folds[i]) for i in idxs], folds_sub)
+
+        return _eval_mat, ec
+
+    sel_kw = dict(select_kwargs)
+    sel_kw.pop("eval_cache", None)
+    sel_kw.pop("cross_seed_bagging", None)
+
+    all_idxs = list(range(k_folds))
+    eval_all, ec_all = _make_subset_eval(all_idxs)
+    chosen_a, ev_a = select_diverse_ensemble(
+        pooled_cands, eval_all, combine_fn, mask_np, wf_s, wf_e,
+        cross_seed_bagging=True, eval_cache=ec_all, **sel_kw,
+    )
+
+    nested_sharpes: list[float] = []
+    nested_excess_irs: list[float] = []
+    if k_folds >= 2 and chosen_a:
+        for j in range(k_folds):
+            other = [i for i in range(k_folds) if i != j]
+            eval_oj, ec_oj = _make_subset_eval(other)
+            ch_oj, _ = select_diverse_ensemble(
+                pooled_cands, eval_oj, combine_fn, mask_np, wf_s, wf_e,
+                cross_seed_bagging=True, eval_cache=ec_oj, **sel_kw,
+            )
+            if ch_oj:
+                mat_oj = combine_fn([x["mat"] for x in ch_oj])
+                sim_j = sim_single_fold_fn(mat_oj, in_folds[j])
+                nested_sharpes.append(float(sim_j["metrics"].sharpe))
+                if bm_fold_navs is not None and j < len(bm_fold_navs):
+                    nested_excess_irs.append(compute_fold_excess_ir(sim_j["nav"], bm_fold_navs[j]))
+            else:
+                nested_sharpes.append(0.0)
+                if bm_fold_navs is not None and j < len(bm_fold_navs):
+                    nested_excess_irs.append(0.0)
+    else:
+        nested_sharpes = [float(x) for x in ev_a.get("fold_sharpes", [])]
+        if bm_fold_navs is not None and chosen_a:
+            mat_all = combine_fn([x["mat"] for x in chosen_a])
+            for j in range(k_folds):
+                if j < len(bm_fold_navs):
+                    sim_j = sim_single_fold_fn(mat_all, in_folds[j])
+                    nested_excess_irs.append(compute_fold_excess_ir(sim_j["nav"], bm_fold_navs[j]))
+
+    return chosen_a, ev_a, nested_sharpes, nested_excess_irs
 
 
 def evaluate_deployment_gate(

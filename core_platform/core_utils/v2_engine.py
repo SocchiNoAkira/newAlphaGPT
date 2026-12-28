@@ -262,7 +262,7 @@ def fit_ridge_panel(
     fit_s: int,
     fit_e: int,
     feature_names: tuple[str, ...] | list[str],
-    alphas: tuple[float, ...] = (30.0, 100.0, 300.0, 1000.0, 3000.0),
+    alphas: tuple[float, ...] = (30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0),
     purge_days: int = 21,
     half_life_days: float = 900.0,
 ) -> dict[str, Any]:
@@ -596,11 +596,23 @@ class ShallowGBDTRegressor:
 
 
 class ContestantBModel:
-    """Regularized multi-factor ML contestant: 60% Ridge + 40% shallow GBDT (pure JSON!)."""
+    """Regularized multi-factor ML contestant: Ridge + bagged shallow GBDT (pure JSON!)."""
 
-    def __init__(self, ridge: dict[str, Any], gbdt: ShallowGBDTRegressor, ridge_weight: float = 0.60) -> None:
+    def __init__(
+        self,
+        ridge: dict[str, Any],
+        gbdt: ShallowGBDTRegressor | None = None,
+        ridge_weight: float = 0.60,
+        gbdt_bags: list[ShallowGBDTRegressor] | None = None,
+    ) -> None:
         self.ridge = ridge
-        self.gbdt = gbdt
+        if gbdt_bags is not None and len(gbdt_bags) > 0:
+            self.gbdt_bags = list(gbdt_bags)
+        elif gbdt is not None:
+            self.gbdt_bags = [gbdt]
+        else:
+            raise ValueError("ContestantBModel requires gbdt or gbdt_bags")
+        self.gbdt = self.gbdt_bags[0]
         self.ridge_weight = float(ridge_weight)
 
     @classmethod
@@ -617,23 +629,57 @@ class ContestantBModel:
         seed: int = 42,
         half_life_days: float = 900.0,
         device: str | torch.device | None = None,
+        n_bags: int = 3,
     ) -> "ContestantBModel":
         ridge = fit_ridge_panel(
             feat_np, mask_np, target_np, valid_tmask, fit_s, fit_e, feature_names,
             purge_days=purge_days, half_life_days=half_life_days,
         )
-        X, y, w, _ = _extract_panel_xy(feat_np, mask_np, target_np, valid_tmask, fit_s, fit_e, half_life_days=half_life_days)
-        gbdt = ShallowGBDTRegressor(
-            n_estimators=25, max_depth=2, learning_rate=0.06,
-            reg_lambda=25.0, min_child_samples=60, n_bins=16,
-            subsample=0.8, colsample=0.75, seed=seed,
-        )
-        gbdt.fit(X, y, sample_weight=w, device=device)
-        return cls(ridge=ridge, gbdt=gbdt, ridge_weight=0.60)
+        X, y, w, t_arr = _extract_panel_xy(feat_np, mask_np, target_np, valid_tmask, fit_s, fit_e, half_life_days=half_life_days)
+        n_bags_i = max(1, int(n_bags))
+
+        # Purged internal temporal selection of Ridge vs GBDT blend weight
+        ridge_weight = 0.60
+        span = int(fit_e - fit_s)
+        val_cut = fit_s + int(span * 0.78)
+        tr_cut = val_cut - int(purge_days)
+        tr_sel = t_arr <= tr_cut
+        va_sel = t_arr >= val_cut
+        if int(tr_sel.sum()) >= 60 and int(va_sel.sum()) >= 30:
+            b0_in, cf_in = _solve_ridge(X[tr_sel], y[tr_sel], w[tr_sel], float(ridge["alpha"]))
+            pr_va = X[va_sel] @ cf_in + b0_in
+            g_in = ShallowGBDTRegressor(
+                n_estimators=20, max_depth=2, learning_rate=0.055,
+                reg_lambda=30.0, min_child_samples=60, n_bins=16,
+                subsample=0.8, colsample=0.75, seed=seed + 991,
+            )
+            g_in.fit(X[tr_sel], y[tr_sel], sample_weight=w[tr_sel], device=device)
+            pg_va = g_in.predict(X[va_sel])
+            pr_s = float(np.std(pr_va)) + 1e-8
+            pg_s = float(np.std(pg_va)) + 1e-8
+            pr_z = (pr_va - float(np.mean(pr_va))) / pr_s
+            pg_z = (pg_va - float(np.mean(pg_va))) / pg_s
+            best_ic = -1e9
+            for rw in (0.35, 0.50, 0.65, 0.80):
+                ic = _mean_daily_ic(rw * pr_z + (1.0 - rw) * pg_z, y[va_sel], t_arr[va_sel])
+                if ic > best_ic:
+                    best_ic = ic
+                    ridge_weight = float(rw)
+
+        gbdt_bags: list[ShallowGBDTRegressor] = []
+        for b in range(n_bags_i):
+            gbdt_b = ShallowGBDTRegressor(
+                n_estimators=20, max_depth=2, learning_rate=0.055,
+                reg_lambda=30.0, min_child_samples=60, n_bins=16,
+                subsample=0.8, colsample=0.75, seed=int(seed) + 17 * b,
+            )
+            gbdt_b.fit(X, y, sample_weight=w, device=device)
+            gbdt_bags.append(gbdt_b)
+        return cls(ridge=ridge, gbdt=gbdt_bags[0], ridge_weight=ridge_weight, gbdt_bags=gbdt_bags)
 
     def predict_rank_matrix(self, feat_np: np.ndarray, mask_np: np.ndarray) -> np.ndarray:
         r_mat = predict_ridge_panel(self.ridge, feat_np)
-        g_mat = self.gbdt.predict_panel(feat_np)
+        g_mat = np.mean([g.predict_panel(feat_np) for g in self.gbdt_bags], axis=0)
         rk_r = rank_average_scores([r_mat], mask_np)
         rk_g = rank_average_scores([g_mat], mask_np)
         blend = self.ridge_weight * rk_r + (1.0 - self.ridge_weight) * rk_g
@@ -644,41 +690,67 @@ class ContestantBModel:
             "type": "ridge_plus_shallow_gbdt_v2",
             "ridge_weight": self.ridge_weight,
             "ridge": self.ridge,
-            "gbdt": self.gbdt.to_dict(),
+            "gbdt": self.gbdt_bags[0].to_dict(),
+            "gbdt_bags": [g.to_dict() for g in self.gbdt_bags],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ContestantBModel":
+        bags_raw = data.get("gbdt_bags")
+        if bags_raw:
+            bags = [ShallowGBDTRegressor.from_dict(g) for g in bags_raw]
+        else:
+            bags = [ShallowGBDTRegressor.from_dict(data["gbdt"])]
         return cls(
             ridge=dict(data["ridge"]),
-            gbdt=ShallowGBDTRegressor.from_dict(data["gbdt"]),
+            gbdt=bags[0],
             ridge_weight=float(data.get("ridge_weight", 0.60)),
+            gbdt_bags=bags,
         )
 
 
 def compute_forward_1d_target(
     hfq_open_1d: np.ndarray,
     horizon: int = 10,
+    horizons: tuple[int, ...] | None = None,
+    weights: tuple[float, ...] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute strictly forward open-to-open return target for 1D timing tracks (e.g., Gold).
 
-    Signal at close `t` enters at `open[t+1]` and exits at `open[t+1+horizon]`.
-    `valid_tmask_1d[t]` is False when `t + 1 + horizon >= T` or prices invalid.
+    Supports both legacy single `horizon` and multi-horizon `(horizons, weights)` blend.
+    Signal at close `t` enters at `open[t+1]` and exits at `open[t+1+h]`.
+    `valid[t]` is False when any horizon `t + 1 + h >= T` or prices invalid.
     """
     ho = np.asarray(hfq_open_1d, dtype=np.float64).reshape(-1)
     t_len = len(ho)
-    h_i = int(horizon)
+    if horizons is None:
+        hs = (int(horizon),)
+        ws = (1.0,)
+    else:
+        hs = tuple(int(h) for h in horizons)
+        if weights is None:
+            ws = tuple(1.0 / len(hs) for _ in hs)
+        else:
+            w_sum = max(float(sum(weights)), 1e-9)
+            ws = tuple(float(w) / w_sum for w in weights)
+
     target = np.zeros(t_len, dtype=np.float64)
-    valid = np.zeros(t_len, dtype=bool)
-    if t_len <= h_i + 1:
-        return target, valid
-    end_t = t_len - 1 - h_i
-    p0 = ho[1 : end_t + 1]
-    p1 = ho[1 + h_i : end_t + 1 + h_i]
-    ok = (p0 > 0) & (p1 > 0) & np.isfinite(p0) & np.isfinite(p1)
-    target[:end_t][ok] = np.clip(p1[ok] / p0[ok] - 1.0, -0.35, 0.50)
-    valid[:end_t] = ok
-    return target, valid
+    all_valid = np.ones(t_len, dtype=bool)
+    for h_i, w_i in zip(hs, ws):
+        if t_len <= h_i + 1:
+            return np.zeros(t_len, dtype=np.float64), np.zeros(t_len, dtype=bool)
+        end_t = t_len - 1 - h_i
+        p0 = ho[1 : end_t + 1]
+        p1 = ho[1 + h_i : end_t + 1 + h_i]
+        ok = (p0 > 0) & (p1 > 0) & np.isfinite(p0) & np.isfinite(p1)
+        part = np.zeros(t_len, dtype=np.float64)
+        part[:end_t][ok] = np.clip(p1[ok] / p0[ok] - 1.0, -0.35, 0.50)
+        target += w_i * part
+        valid_h = np.zeros(t_len, dtype=bool)
+        valid_h[:end_t] = ok
+        all_valid &= valid_h
+    target[~all_valid] = 0.0
+    return target, all_valid
 
 
 def _extract_1d_xy(
@@ -715,17 +787,24 @@ def _scalar_corr(a: np.ndarray, b: np.ndarray) -> float:
 
 
 class ContestantB1DModel:
-    """1D timing Contestant B: Ridge (65%) + shallow GBDT (35%), pure JSON, zero look-ahead."""
+    """1D timing Contestant B: Ridge + bagged shallow GBDT, pure JSON, zero look-ahead."""
 
     def __init__(
         self,
         ridge: dict[str, Any],
-        gbdt: ShallowGBDTRegressor,
+        gbdt: ShallowGBDTRegressor | None = None,
         ridge_weight: float = 0.65,
         norm_stats: dict[str, float] | None = None,
+        gbdt_bags: list[ShallowGBDTRegressor] | None = None,
     ) -> None:
         self.ridge = ridge
-        self.gbdt = gbdt
+        if gbdt_bags is not None and len(gbdt_bags) > 0:
+            self.gbdt_bags = list(gbdt_bags)
+        elif gbdt is not None:
+            self.gbdt_bags = [gbdt]
+        else:
+            raise ValueError("ContestantB1DModel requires gbdt or gbdt_bags")
+        self.gbdt = self.gbdt_bags[0]
         self.ridge_weight = float(ridge_weight)
         self.norm_stats = norm_stats or {"r_mean": 0.0, "r_std": 1.0, "g_mean": 0.0, "g_std": 1.0}
 
@@ -738,18 +817,19 @@ class ContestantB1DModel:
         fit_s: int,
         fit_e: int,
         feature_names: tuple[str, ...] | list[str],
-        alphas: tuple[float, ...] = (10.0, 30.0, 100.0, 300.0, 1000.0),
+        alphas: tuple[float, ...] = (10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0),
         purge_days: int = 21,
         seed: int = 42,
         half_life_days: float = 900.0,
         device: str | torch.device | None = None,
+        n_bags: int = 3,
     ) -> "ContestantB1DModel":
         X, y, w, t_arr = _extract_1d_xy(feat_np, target_1d, valid_tmask_1d, fit_s, fit_e, half_life_days=half_life_days)
         f_dim = feat_np.shape[1] if np.asarray(feat_np).ndim == 3 else feat_np.shape[0]
         if len(X) < 50:
             ridge = {"alpha": float(alphas[-1]), "intercept": 0.0, "coef": [0.0] * f_dim, "feature_names": list(feature_names)}
             gbdt = ShallowGBDTRegressor(n_estimators=1, max_depth=1, seed=seed)
-            return cls(ridge=ridge, gbdt=gbdt, ridge_weight=0.65)
+            return cls(ridge=ridge, gbdt=gbdt, ridge_weight=0.65, gbdt_bags=[gbdt])
 
         span = int(fit_e - fit_s)
         val_cut = fit_s + int(span * 0.78)
@@ -757,6 +837,7 @@ class ContestantB1DModel:
         tr_sel = t_arr <= tr_cut
         va_sel = t_arr >= val_cut
         best_alpha = float(alphas[2] if len(alphas) > 2 else alphas[0])
+        ridge_weight = 0.65
         if int(tr_sel.sum()) >= 35 and int(va_sel.sum()) >= 20:
             best_c = -1e9
             for a in alphas:
@@ -766,6 +847,24 @@ class ContestantB1DModel:
                 if sc > best_c:
                     best_c = sc
                     best_alpha = float(a)
+            # Purged inner selection of Ridge vs GBDT blend weight
+            b0_in, cf_in = _solve_ridge(X[tr_sel], y[tr_sel], w[tr_sel], best_alpha)
+            pr_va = X[va_sel] @ cf_in + b0_in
+            g_in = ShallowGBDTRegressor(
+                n_estimators=20, max_depth=2, learning_rate=0.055,
+                reg_lambda=30.0, min_child_samples=40, n_bins=12,
+                subsample=0.8, colsample=0.75, seed=seed + 991,
+            )
+            g_in.fit(X[tr_sel], y[tr_sel], sample_weight=w[tr_sel], device=device)
+            pg_va = g_in.predict(X[va_sel])
+            pr_z = (pr_va - float(np.mean(pr_va))) / (float(np.std(pr_va)) + 1e-8)
+            pg_z = (pg_va - float(np.mean(pg_va))) / (float(np.std(pg_va)) + 1e-8)
+            best_bc = -1e9
+            for rw in (0.35, 0.50, 0.65, 0.80):
+                bc = _scalar_corr(rw * pr_z + (1.0 - rw) * pg_z, y[va_sel])
+                if bc > best_bc:
+                    best_bc = bc
+                    ridge_weight = float(rw)
 
         intercept, coef = _solve_ridge(X, y, w, best_alpha)
         ridge = {
@@ -774,22 +873,26 @@ class ContestantB1DModel:
             "coef": [round(float(c), 8) for c in coef],
             "feature_names": list(feature_names),
         }
-        gbdt = ShallowGBDTRegressor(
-            n_estimators=20, max_depth=2, learning_rate=0.05,
-            reg_lambda=25.0, min_child_samples=40, n_bins=12,
-            subsample=0.8, colsample=0.75, seed=seed,
-        )
-        gbdt.fit(X, y, sample_weight=w, device=device)
+        n_bags_i = max(1, int(n_bags))
+        gbdt_bags: list[ShallowGBDTRegressor] = []
+        for b in range(n_bags_i):
+            gbdt_b = ShallowGBDTRegressor(
+                n_estimators=20, max_depth=2, learning_rate=0.055,
+                reg_lambda=30.0, min_child_samples=40, n_bins=12,
+                subsample=0.8, colsample=0.75, seed=int(seed) + 17 * b,
+            )
+            gbdt_b.fit(X, y, sample_weight=w, device=device)
+            gbdt_bags.append(gbdt_b)
 
         r_tr = X @ coef + intercept
-        g_tr = gbdt.predict(X)
+        g_tr = np.mean([g.predict(X) for g in gbdt_bags], axis=0)
         norm_stats = {
             "r_mean": round(float(np.mean(r_tr)), 8),
             "r_std": round(float(max(np.std(r_tr), 1e-6)), 8),
             "g_mean": round(float(np.mean(g_tr)), 8),
             "g_std": round(float(max(np.std(g_tr), 1e-6)), 8),
         }
-        return cls(ridge=ridge, gbdt=gbdt, ridge_weight=0.65, norm_stats=norm_stats)
+        return cls(ridge=ridge, gbdt=gbdt_bags[0], ridge_weight=ridge_weight, norm_stats=norm_stats, gbdt_bags=gbdt_bags)
 
     def predict_1d(self, feat_np: np.ndarray) -> np.ndarray:
         f_arr = np.asarray(feat_np, dtype=np.float64)
@@ -798,7 +901,7 @@ class ContestantB1DModel:
         coef = np.asarray(self.ridge["coef"], dtype=np.float64)
         intercept = float(self.ridge["intercept"])
         r_raw = f_clean @ coef + intercept
-        g_raw = self.gbdt.predict(f_clean)
+        g_raw = np.mean([g.predict(f_clean) for g in self.gbdt_bags], axis=0)
         ns = self.norm_stats
         r_z = np.clip((r_raw - float(ns["r_mean"])) / max(float(ns["r_std"]), 1e-6), -4.0, 4.0)
         g_z = np.clip((g_raw - float(ns["g_mean"])) / max(float(ns["g_std"]), 1e-6), -4.0, 4.0)
@@ -809,17 +912,24 @@ class ContestantB1DModel:
             "type": "ridge_plus_shallow_gbdt_1d_v2",
             "ridge_weight": self.ridge_weight,
             "ridge": self.ridge,
-            "gbdt": self.gbdt.to_dict(),
+            "gbdt": self.gbdt_bags[0].to_dict(),
+            "gbdt_bags": [g.to_dict() for g in self.gbdt_bags],
             "norm_stats": self.norm_stats,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ContestantB1DModel":
+        bags_raw = data.get("gbdt_bags")
+        if bags_raw:
+            bags = [ShallowGBDTRegressor.from_dict(g) for g in bags_raw]
+        else:
+            bags = [ShallowGBDTRegressor.from_dict(data["gbdt"])]
         return cls(
             ridge=dict(data["ridge"]),
-            gbdt=ShallowGBDTRegressor.from_dict(data["gbdt"]),
+            gbdt=bags[0],
             ridge_weight=float(data.get("ridge_weight", 0.65)),
             norm_stats=dict(data.get("norm_stats") or {"r_mean": 0.0, "r_std": 1.0, "g_mean": 0.0, "g_std": 1.0}),
+            gbdt_bags=bags,
         )
 
 
@@ -841,7 +951,7 @@ def _causal_zscore_1d(arr: np.ndarray, window: int = 60, min_periods: int = 15) 
 def blend_contestant_scores_1d(
     scores_dict: dict[str, np.ndarray],
     weights_dict: dict[str, float],
-    window: int = 60,
+    window: int = 250,
 ) -> np.ndarray:
     """Strictly causal rolling z-score weighted blend of 1D timing contestants."""
     ref = next(iter(scores_dict.values())).reshape(-1)
@@ -856,6 +966,70 @@ def blend_contestant_scores_1d(
     if w_tot <= 1e-8:
         return _causal_zscore_1d(ref, window=window)
     return acc / w_tot
+
+
+def blend_target_weights_1d(
+    weights_dict: dict[str, np.ndarray],
+    referee_weights: dict[str, float],
+) -> np.ndarray:
+    """Convex blend of causal 1D target exposure arrays in [0, 1] (zero double z-scoring!)."""
+    ref = next(iter(weights_dict.values())).reshape(-1)
+    acc = np.zeros(len(ref), dtype=np.float64)
+    w_tot = 0.0
+    for k, rw in referee_weights.items():
+        wf = float(rw)
+        if wf <= 1e-8 or k not in weights_dict:
+            continue
+        arr = np.clip(np.nan_to_num(np.asarray(weights_dict[k], dtype=np.float64).reshape(-1), nan=0.0), 0.0, 1.0)
+        acc += wf * arr
+        w_tot += wf
+    if w_tot <= 1e-8:
+        return np.clip(np.nan_to_num(ref.astype(np.float64), nan=0.0), 0.0, 1.0)
+    return np.clip(acc / w_tot, 0.0, 1.0)
+
+
+def compute_fold_excess_ir(nav_series: Any, bm_nav_series: Any) -> float:
+    """Compute annualized daily excess information ratio clipped to [-3, 3] (strictly causal per fold)."""
+    a = np.asarray(nav_series, dtype=np.float64).reshape(-1)
+    b = np.asarray(bm_nav_series, dtype=np.float64).reshape(-1)
+    ln = min(len(a), len(b))
+    if ln < 15:
+        return 0.0
+    ra = a[1:ln] / np.maximum(a[: ln - 1], 1e-12) - 1.0
+    rb = b[1:ln] / np.maximum(b[: ln - 1], 1e-12) - 1.0
+    diff = np.nan_to_num(ra - rb, nan=0.0, posinf=0.0, neginf=0.0)
+    sd = float(np.std(diff))
+    if sd < 1e-7:
+        return 0.0
+    ir = float(np.mean(diff) / sd * np.sqrt(252.0))
+    return float(np.clip(ir, -3.0, 3.0))
+
+
+def compute_fold_ew_nav(
+    px_mat: np.ndarray,
+    mask_mat: np.ndarray | None,
+    s_idx: int,
+    e_idx: int,
+) -> np.ndarray:
+    """Strictly causal equal-weight universe NAV over [s_idx .. e_idx] (handles 1D [T] or 2D [N, T])."""
+    arr = np.asarray(px_mat, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    n, t_len = arr.shape
+    m = np.ones((n, t_len), dtype=bool) if mask_mat is None else np.asarray(mask_mat, dtype=bool)
+    n_days = e_idx - s_idx + 1
+    nav = np.ones(max(n_days, 1), dtype=np.float64)
+    for k in range(1, n_days):
+        t = s_idx + k
+        p0 = arr[:, t - 1]
+        p1 = arr[:, t]
+        ok = m[:, t - 1] & (p0 > 0) & (p1 > 0) & np.isfinite(p0) & np.isfinite(p1)
+        if np.any(ok):
+            r = float(np.mean(np.clip(p1[ok] / p0[ok] - 1.0, -0.35, 0.50)))
+        else:
+            r = 0.0
+        nav[k] = nav[k - 1] * max(1.0 + r, 0.05)
+    return nav
 
 
 def compute_prior_score_1a(
@@ -1016,37 +1190,62 @@ def compute_referee_weights(
     shrink: float = 0.35,
     max_weight: float = 0.65,
     c_soft_floor: float = -0.10,
+    oof_excess_ir_by_contestant: dict[str, list[float]] | None = None,
+    excess_weight: float = 0.0,
+    knockout_floor: float = 0.0,
+    max_weight_by_contestant: dict[str, float] | None = None,
+    min_diversification_floor: float = 0.0,
 ) -> dict[str, Any]:
     """Conservative lightweight mathematical referee (NO neural meta-model!).
 
-    Reads ONLY out-of-fold post-cost Sharpe ratios for contestants A, B, C.
-    Zeroes out negative/unstable contestants, caps single-contestant weight at
-    `max_weight` via iterative redistribution (stabilizer C kept at `1 - max_weight`
-    when sole survivor != C and C mean OOF Sharpe >= `c_soft_floor`), and falls
-    back to 100% C if all fail.
+    Reads ONLY out-of-fold post-cost Sharpe ratios (and optional excess IR vs benchmark)
+    for contestants A, B, C. Defaults preserve exact legacy behavior when optional
+    excess/diversification arguments are omitted.
     """
     keys = ("A", "B", "C")
     p_map = {"A": float(prior_weights[0]), "B": float(prior_weights[1]), "C": float(prior_weights[2])}
+    ew = float(np.clip(excess_weight, 0.0, 1.0)) if oof_excess_ir_by_contestant is not None else 0.0
 
     utilities: dict[str, float] = {}
     mean_sh: dict[str, float] = {}
     min_sh: dict[str, float] = {}
+    mean_eir: dict[str, float] = {}
     survivors: list[str] = []
 
     for k in keys:
         vals = [float(x) for x in oof_metrics_by_contestant.get(k, []) if np.isfinite(x)]
         if not vals:
-            mean_sh[k], min_sh[k], utilities[k] = -1.0, -1.0, -2.0
+            mean_sh[k], min_sh[k], mean_eir[k], utilities[k] = -1.0, -1.0, 0.0, -2.0
             continue
         mu = float(np.mean(vals))
-        sd = float(np.std(vals))
         mn = float(np.min(vals))
-        u = mu - 0.40 * sd + 0.25 * mn
         mean_sh[k] = round(mu, 3)
         min_sh[k] = round(mn, 3)
+        if ew > 0.0 and oof_excess_ir_by_contestant is not None:
+            e_vals = [float(x) for x in oof_excess_ir_by_contestant.get(k, []) if np.isfinite(x)]
+            ln = min(len(vals), len(e_vals))
+            if ln > 0:
+                eff_vals = [(1.0 - ew) * vals[i] + ew * e_vals[i] for i in range(ln)]
+                mean_eir[k] = round(float(np.mean(e_vals[:ln])), 3)
+            else:
+                eff_vals = vals
+                mean_eir[k] = 0.0
+        else:
+            eff_vals = vals
+            mean_eir[k] = 0.0
+
+        mu_eff = float(np.mean(eff_vals))
+        sd_eff = float(np.std(eff_vals))
+        mn_eff = float(np.min(eff_vals))
+        u = mu_eff - 0.40 * sd_eff + 0.25 * mn_eff
         utilities[k] = round(u, 3)
-        if mu > 0.0 and u > -0.15:
+        if mu_eff > float(knockout_floor) and u > float(knockout_floor) - 0.15:
             survivors.append(k)
+
+    def _cap_of(k: str) -> float:
+        if max_weight_by_contestant is not None and k in max_weight_by_contestant:
+            return float(max_weight_by_contestant[k])
+        return float(max_weight)
 
     name_map = {"A": "短公式AI", "B": "多因子ML", "C": "经典先验"}
     if not survivors:
@@ -1055,8 +1254,9 @@ def compute_referee_weights(
     elif len(survivors) == 1:
         sole = survivors[0]
         weights = {"A": 0.0, "B": 0.0, "C": 0.0}
-        if sole != "C" and mean_sh["C"] >= float(c_soft_floor) and 0.0 < float(max_weight) < 1.0:
-            cap_v = round(float(max_weight), 4)
+        cap_s = _cap_of(sole)
+        if sole != "C" and mean_sh["C"] >= float(c_soft_floor) and 0.0 < cap_s < 1.0:
+            cap_v = round(cap_s, 4)
             weights[sole] = cap_v
             weights["C"] = round(1.0 - cap_v, 4)
             exp_cn = (
@@ -1076,42 +1276,61 @@ def compute_referee_weights(
             for k in survivors
         }
         tot_b = max(sum(blended.values()), 1e-12)
-        eff_cap = max(float(max_weight), 1.0 / len(survivors))
-        locked: dict[str, float] = {}
-        free = list(survivors)
+        cap_sum = sum(_cap_of(k) for k in survivors)
+        eff_caps = {
+            k: (_cap_of(k) if cap_sum >= 1.0 - 1e-9 else max(_cap_of(k), 1.0 / len(survivors)))
+            for k in survivors
+        }
+        eff_floors = {
+            k: min(float(min_diversification_floor), eff_caps[k], 1.0 / len(survivors))
+            if float(min_diversification_floor) > 0.0 else 0.0
+            for k in survivors
+        }
         w_cur = {k: blended[k] / tot_b for k in survivors}
-        for _ in range(len(survivors) + 1):
-            over = [k for k in free if w_cur[k] > eff_cap + 1e-12]
-            if not over:
-                break
-            for k in over:
-                locked[k] = eff_cap
-            free = [k for k in free if k not in locked]
-            rem_mass = max(0.0, 1.0 - sum(locked.values()))
-            free_sum = sum(blended[k] for k in free)
+        # Iterative bounded projection onto sum(w)=1, eff_floors[k] <= w[k] <= eff_caps[k]
+        locked: dict[str, float] = {}
+        for _ in range(len(survivors) * 2 + 2):
+            changed = False
+            free = [k for k in survivors if k not in locked]
             if not free:
                 break
-            if free_sum <= 1e-12:
-                for k in free:
-                    w_cur[k] = rem_mass / len(free)
-            else:
-                for k in free:
-                    w_cur[k] = rem_mass * (blended[k] / free_sum)
+            rem_mass = max(0.0, 1.0 - sum(locked.values()))
+            free_sum = sum(blended[k] for k in free)
+            for k in free:
+                w_cur[k] = (rem_mass / len(free)) if free_sum <= 1e-12 else rem_mass * (blended[k] / free_sum)
+            for k in free:
+                if w_cur[k] > eff_caps[k] + 1e-12:
+                    locked[k] = eff_caps[k]
+                    changed = True
+                elif w_cur[k] < eff_floors[k] - 1e-12:
+                    locked[k] = eff_floors[k]
+                    changed = True
+            if not changed:
+                break
         final_f = {k: locked[k] if k in locked else w_cur[k] for k in survivors}
+        f_sum = sum(final_f.values())
+        if abs(f_sum - 1.0) > 1e-9 and f_sum > 1e-12:
+            final_f = {k: v / f_sum for k, v in final_f.items()}
         weights = {k: round(final_f[k], 4) if k in final_f else 0.0 for k in keys}
         diff = round(1.0 - sum(weights.values()), 4)
         if abs(diff) > 1e-9:
-            room_cands = [k for k in survivors if (k not in locked) or diff < 0] or survivors
+            room_cands = [k for k in survivors if (diff > 0 and weights[k] < eff_caps[k]) or (diff < 0 and weights[k] > eff_floors[k])] or survivors
             adj_k = max(room_cands, key=lambda x: weights[x])
             weights[adj_k] = round(weights[adj_k] + diff, 4)
-        parts = [f"{name_map[k]}({k}) {weights[k]:.0%}[OOF夏普{mean_sh[k]:+.2f}]" for k in keys]
-        exp_cn = f"裁判保守软加权（上限{eff_cap:.0%}，基于严格滚动样本外扣费夏普与稳定性）：" + "，".join(parts) + "。"
+        if ew > 0.0:
+            parts = [f"{name_map[k]}({k}) {weights[k]:.0%}[夏普{mean_sh[k]:+.2f}/超额IR{mean_eir[k]:+.2f}]" for k in keys]
+            exp_cn = f"裁判保守软加权（含{ew:.0%}超额IR，分选手封顶）:" + "，".join(parts) + "。"
+        else:
+            eff_cap_disp = max(eff_caps.values())
+            parts = [f"{name_map[k]}({k}) {weights[k]:.0%}[OOF夏普{mean_sh[k]:+.2f}]" for k in keys]
+            exp_cn = f"裁判保守软加权（上限{eff_cap_disp:.0%}，基于严格滚动样本外扣费夏普与稳定性）：" + "，".join(parts) + "。"
 
     return {
         "weights": weights,
         "utilities": utilities,
         "oof_mean_sharpes": mean_sh,
         "oof_min_sharpes": min_sh,
+        "oof_mean_excess_ir": mean_eir,
         "survivors": survivors,
         "prior_weights": p_map,
         "beta": float(beta),
