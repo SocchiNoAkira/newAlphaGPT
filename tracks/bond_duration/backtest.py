@@ -59,7 +59,7 @@ def compute_target_weights_4a(
     held = set(held_set) if held_set else set()
 
     valid = np.where(mask[:, sig_t])[0]
-    order = valid[np.argsort(score_col[valid])[::-1]] if len(valid) else np.array([], dtype=int)
+    order = valid[np.argsort(-score_col[valid], kind="mergesort")] if len(valid) else np.array([], dtype=int)
     rk_map = {int(idx): r for r, idx in enumerate(order, 1)}
     ranked_info: list[tuple[int, float, bool]] = []
     spike_map: dict[int, bool] = {}
@@ -72,27 +72,44 @@ def compute_target_weights_4a(
         ranked_info.append((int(i), float(score_col[i]), bool(spike)))
 
     # Keep currently held bonds within buffer_rank (if not spike-flagged!)
-    chosen_idxs: list[int] = []
+    chosen_entries: list[tuple[int, float]] = []
+    chosen_set: set[int] = set()
     for i in sorted(held, key=lambda idx: rk_map.get(idx, 999)):
-        if len(chosen_idxs) >= top_k:
+        if len(chosen_entries) >= top_k:
             break
         if rk_map.get(int(i), 999) <= buffer_rank and not spike_map.get(int(i), False):
-            chosen_idxs.append(int(i))
-    for i, _, _ in ranked_info:
-        if len(chosen_idxs) >= top_k:
-            break
-        if i not in chosen_idxs:
-            chosen_idxs.append(i)
+            chosen_entries.append((int(i), 1.0 / max(top_k, 1)))
+            chosen_set.add(int(i))
+
+    # Fill remaining slots cleanly with tie-safe equal splitting (zero positional bias!)
+    slots_rem = top_k - len(chosen_entries)
+    if slots_rem > 0:
+        avail = [(i, sc) for i, sc, _ in ranked_info if i not in chosen_set]
+        if avail:
+            rem_budget = slots_rem / max(top_k, 1) if len(chosen_entries) > 0 else 1.0
+            if len(avail) <= slots_rem:
+                for i, _ in avail:
+                    chosen_entries.append((i, rem_budget / len(avail)))
+            else:
+                cutoff_sc = avail[slots_rem - 1][1]
+                strictly_above = [i for i, sc in avail if sc > cutoff_sc + 1e-10]
+                tied_at_cut = [i for i, sc in avail if abs(sc - cutoff_sc) <= 1e-10]
+                unit_w = rem_budget / slots_rem
+                for i in strictly_above:
+                    chosen_entries.append((i, unit_w))
+                rem_after_above = slots_rem - len(strictly_above)
+                if tied_at_cut and rem_after_above > 0:
+                    tied_w = (rem_after_above * unit_w) / len(tied_at_cut)
+                    for i in tied_at_cut:
+                        chosen_entries.append((i, tied_w))
 
     tgt_w = np.zeros(len(codes), dtype=np.float64)
-    if chosen_idxs:
-        slot = 1.0 / len(chosen_idxs)
-        for ci in chosen_idxs:
-            if spike_map.get(ci, False):
-                safe_idx = short_idx if mask[short_idx, sig_t] else cash_idx
-                tgt_w[safe_idx] += slot
-            else:
-                tgt_w[ci] += slot
+    for ci, slot in chosen_entries:
+        if spike_map.get(ci, False):
+            safe_idx = short_idx if mask[short_idx, sig_t] else cash_idx
+            tgt_w[safe_idx] += slot
+        else:
+            tgt_w[ci] += slot
     return tgt_w, ranked_info, any_spike
 
 
@@ -245,11 +262,22 @@ def fast_score_bond(score_mat: np.ndarray, panel: dict[str, Any], start_idx: int
         elif held_days >= min_hold or cur_w.sum() < 0.5:
             valid = np.where(mask[:, sig_t])[0]
             if len(valid) > 0:
-                order = valid[np.argsort(score_mat[valid, sig_t])[::-1]]
-                chosen = order[: min(top_k, len(order))]
+                sc_v = score_mat[valid, sig_t]
+                order = valid[np.argsort(-sc_v, kind="mergesort")]
                 tgt_w[:] = 0.0
-                slot = 1.0 / len(chosen)
-                for ci in chosen:
+                if len(order) <= top_k:
+                    entries = [(int(ci), 1.0 / len(order)) for ci in order]
+                else:
+                    cutoff_sc = float(score_mat[order[top_k - 1], sig_t])
+                    above = [int(ci) for ci in order if float(score_mat[ci, sig_t]) > cutoff_sc + 1e-10]
+                    tied = [int(ci) for ci in order if abs(float(score_mat[ci, sig_t]) - cutoff_sc) <= 1e-10]
+                    unit_w = 1.0 / max(top_k, 1)
+                    entries = [(ci, unit_w) for ci in above]
+                    rem_k = top_k - len(above)
+                    if tied and rem_k > 0:
+                        tw = (rem_k * unit_w) / len(tied)
+                        entries.extend((ci, tw) for ci in tied)
+                for ci, slot in entries:
                     if ci != short_idx and ci != cash_idx and vol5[ci, sig_t] > spike_lim * max(vol60[ci, sig_t], 1e-4) and hc[ci, sig_t] < ma20[ci, sig_t]:
                         tgt_w[short_idx if mask[short_idx, sig_t] else cash_idx] += slot
                     else:

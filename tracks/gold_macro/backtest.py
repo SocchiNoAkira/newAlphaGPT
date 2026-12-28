@@ -211,6 +211,19 @@ def fast_score_gold(score_1d: np.ndarray, panel: dict[str, Any], start_idx: int,
     return fast_yearly_score(nav, cache["years"][start_idx : end_idx + 1], tos, dom, dominance_limit=0.90, to_limit=18.0)
 
 
+def compute_zero_ai_shell_weights(panel: dict[str, Any], target_vol: float | None = None) -> np.ndarray:
+    """Same-shell zero-AI baseline for Track 2: MA60 trend gate + identical vol targeting & jump cap."""
+    cache = _prepare_gold_cache(panel)
+    gc = panel["gold_hfq_close"]
+    ma60 = cache["ma60"]
+    vol20 = cache["vol20"]
+    t_vol = float(target_vol) if target_vol is not None else float(panel["cfg"]["rules"]["target_vol"])
+    in_up = np.isfinite(ma60) & (gc >= ma60)
+    raw_w = np.where(in_up, 0.65, 0.15)
+    vol_scale = np.clip(t_vol / np.maximum(vol20, 0.08), 0.60, 1.0)
+    return np.clip(raw_w * vol_scale, 0.0, 1.0)
+
+
 def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int, ens_score: np.ndarray | None = None) -> dict[str, Any]:
     cache = _prepare_gold_cache(panel)
     t_len = len(panel["dates"])
@@ -218,6 +231,7 @@ def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int, ens_s
     ma60 = cache["ma60"]
     dummy = np.zeros(t_len)
     out = {
+        "zero_ai_shell": simulate_gold_timing(dummy, panel, start_idx, end_idx, direct_weights=compute_zero_ai_shell_weights(panel), label="零AI纯风控壳(MA60+波控)"),
         "buy_hold": simulate_gold_timing(dummy, panel, start_idx, end_idx, direct_weights=np.ones(t_len), label="黄金ETF一直拿着"),
         "ma60": simulate_gold_timing(dummy, panel, start_idx, end_idx, direct_weights=(gc >= np.nan_to_num(ma60, nan=0.0)).astype(float), label="黄金MA60简单择时"),
         "cash": simulate_gold_timing(dummy, panel, start_idx, end_idx, direct_weights=np.zeros(t_len), label="银华日利现金"),

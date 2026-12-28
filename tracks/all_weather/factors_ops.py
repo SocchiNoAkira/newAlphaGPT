@@ -37,7 +37,7 @@ OPERATORS_5B = (
     OperatorSpec("ADD", 2, lambda a, b: a + b, cn_template="({} + {})"),
     OperatorSpec("SUB", 2, lambda a, b: a - b, cn_template="({} - {})"),
     OperatorSpec("MUL", 2, lambda a, b: a * b, cn_template="({} × {})"),
-    OperatorSpec("DIV", 2, lambda a, b: a / (b.abs() + 0.5) * b.sign(), cn_template="({} ÷ {})"),
+    OperatorSpec("DIV", 2, lambda a, b: a / (torch.abs(b) + 1.0), cn_template="({} ÷ (|{}|+1))"),
     OperatorSpec("NEG", 1, lambda a: -a, cn_template="反向({})"),
     OperatorSpec("ABS", 1, lambda a: a.abs(), cn_template="绝对值({})"),
     OperatorSpec("TS_DELAY_5", 1, lambda a: ts_delay(a, 5), cn_template="5日前的({})"),
@@ -75,5 +75,6 @@ def compute_features_5b(raw_dict: dict[str, torch.Tensor], tradable_mask: torch.
     corr_eq = torch.clamp((am * bm).sum(dim=-1) / torch.sqrt((am * am).sum(dim=-1) * (bm * bm).sum(dim=-1) + eps), -1.0, 1.0)
 
     feats = [ret_20, ret_60, slope, ma_dev, vol20, vol60, dd60, corr_eq, sharpe60]
-    normed = [rolling_mad_norm(f, window=120, clamp_val=4.0) for f in feats]
-    return torch.stack(normed, dim=1)
+    normed = [cs_zscore(f, tradable_mask=tradable_mask, clamp_val=3.5) for f in feats]
+    out = torch.stack(normed, dim=1)
+    return torch.nan_to_num(out, nan=0.0, posinf=3.5, neginf=-3.5) * tradable_mask.unsqueeze(1).to(out.dtype)

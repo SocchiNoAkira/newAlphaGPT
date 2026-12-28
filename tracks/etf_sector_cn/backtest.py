@@ -132,7 +132,34 @@ def simulate_sector_rotation(
     use_market_switch: bool = True,
     dropout_indices: set[int] | None = None,
     record_trades: bool = False,
+    phase_offset: int = 0,
 ) -> dict[str, Any]:
+    if rebalance_freq == "staggered_biweekly":
+        s0 = simulate_sector_rotation(
+            score_mat, panel, start_idx, end_idx, top_k=top_k, buffer_rank=buffer_rank,
+            rebalance_freq="biweekly", use_market_switch=use_market_switch,
+            dropout_indices=dropout_indices, record_trades=record_trades, phase_offset=0,
+        )
+        s1 = simulate_sector_rotation(
+            score_mat, panel, start_idx, end_idx, top_k=top_k, buffer_rank=buffer_rank,
+            rebalance_freq="biweekly", use_market_switch=use_market_switch,
+            dropout_indices=dropout_indices, record_trades=record_trades, phase_offset=1,
+        )
+        r0 = s0["nav"].pct_change().fillna(s0["nav"].iloc[0] - 1.0).values
+        r1 = s1["nav"].pct_change().fillna(s1["nav"].iloc[0] - 1.0).values
+        r_comb = 0.5 * (r0 + r1)
+        nav_comb = np.cumprod(1.0 + r_comb)
+        nav_s = pd.Series(nav_comb, index=s0["nav"].index)
+        to_s = 0.5 * (s0["turnover"] + s1["turnover"])
+        dom = 0.5 * (s0["dominance_ratio"] + s1["dominance_ratio"])
+        trades = sorted(
+            [{**tr, "reason": f"{tr.get('reason', '')}[批A]"} for tr in s0["trades"]]
+            + [{**tr, "reason": f"{tr.get('reason', '')}[批B]"} for tr in s1["trades"]],
+            key=lambda x: (x["exec_date"], x["code"]),
+        ) if record_trades else []
+        m = compute_metrics(nav_s, label="AlphaGPT行业专家团", turnovers=to_s, dominance_ratio=dom, total_trades=len(trades))
+        return {"nav": nav_s, "turnover": to_s, "metrics": m, "trades": trades, "dominance_ratio": dom}
+
     cfg = panel["cfg"]
     rules = cfg["rules"]
     codes = panel["codes"]
@@ -167,7 +194,7 @@ def simulate_sector_rotation(
                 do_rebal = False
             else:
                 week_cnt += 1
-                if week_cnt % 2 != 0:
+                if (week_cnt + phase_offset) % 2 != 0:
                     do_rebal = False
 
         if do_rebal:
@@ -289,7 +316,14 @@ def compute_sector_baselines(panel: dict[str, Any], start_idx: int, end_idx: int
     return {"csi300": b_300, "equal_sector": b_eq, "hand_slope": b_hand, "csi300_switch": b_sw}
 
 
-def score_sector_formula(score_mat: np.ndarray, panel: dict[str, Any], start_idx: int, end_idx: int, rng: np.random.Generator | None = None) -> float:
+def score_sector_formula(
+    score_mat: np.ndarray,
+    panel: dict[str, Any],
+    start_idx: int,
+    end_idx: int,
+    rng: np.random.Generator | None = None,
+    rebalance_freq: str = "weekly",
+) -> float:
     """Ultra-fast pure-NumPy anti-cheating scorer for Track 1B RL inner loop."""
     c_data = _prepare_sector_cache(panel)
     codes = panel["codes"]
@@ -320,10 +354,18 @@ def score_sector_formula(score_mat: np.ndarray, panel: dict[str, Any], start_idx
     tos = np.empty(n_days, dtype=np.float64)
     hold_days = np.zeros(n_codes, dtype=np.int32)
     cur_nav = 1.0
+    wk_cnt = 0
 
     for k in range(n_days):
         t = start_idx + k
-        if k == 0 or week_end[t]:
+        do_rebal = (k == 0)
+        if not do_rebal and week_end[t]:
+            if rebalance_freq in ("biweekly", "staggered_biweekly"):
+                wk_cnt += 1
+                do_rebal = (wk_cnt % 2 == 1)
+            else:
+                do_rebal = True
+        if do_rebal:
             pairs = [(float(score_mat[i, t]), i) for i in active_sectors if tradable[i, t]]
             pairs.sort(reverse=True)
             rank_pos = {i: r + 1 for r, (_, i) in enumerate(pairs)}

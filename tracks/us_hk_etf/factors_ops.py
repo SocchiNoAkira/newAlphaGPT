@@ -39,7 +39,7 @@ OPERATORS_5A = (
     OperatorSpec("ADD", 2, lambda a, b: a + b, cn_template="({} + {})"),
     OperatorSpec("SUB", 2, lambda a, b: a - b, cn_template="({} - {})"),
     OperatorSpec("MUL", 2, lambda a, b: a * b, cn_template="({} × {})"),
-    OperatorSpec("DIV", 2, lambda a, b: a / (b.abs() + 0.5) * b.sign(), cn_template="({} ÷ {})"),
+    OperatorSpec("DIV", 2, lambda a, b: a / (torch.abs(b) + 1.0), cn_template="({} ÷ (|{}|+1))"),
     OperatorSpec("NEG", 1, lambda a: -a, cn_template="反向({})"),
     OperatorSpec("ABS", 1, lambda a: a.abs(), cn_template="绝对值({})"),
     OperatorSpec("TS_DELAY_5", 1, lambda a: ts_delay(a, 5), cn_template="5日前的({})"),
@@ -73,11 +73,16 @@ def compute_features_5a(raw_dict: dict[str, torch.Tensor], tradable_mask: torch.
     ma_dev_60 = (close - ma60) / torch.clamp(ma60, min=eps)
     vol_20 = ts_std(ret_1, 20) * float(np.sqrt(252.0))
     dd_20 = rolling_drawdown(close, 20)
-    vix_lvl = rolling_zscore(vix, 60).expand(n, -1)
-    vix_chg = ts_delta(vix, 5).expand(n, -1)
-    yspread = (tnx - irx).expand(n, -1)
+    m_f = tradable_mask.to(vol_20.dtype)
+    v_mean = (vol_20 * m_f).sum(dim=0, keepdim=True) / m_f.sum(dim=0, keepdim=True).clamp(min=1.0)
+    risk_proxy = torch.clamp(vol_20 / (v_mean + 1e-6), 0.1, 4.0)
+
+    vix_lvl = rolling_zscore(vix, 60).expand(n, -1) * risk_proxy
+    vix_chg = ts_delta(vix, 5).expand(n, -1) * risk_proxy
+    yspread = (tnx - irx).expand(n, -1) * risk_proxy
     vol_ratio = amt / (ts_mean(amt, 20) + 1.0) - 1.0
 
     feats = [slope, ret_20, ret_60, ma_dev_60, vol_20, dd_20, vix_lvl, vix_chg, yspread, vol_ratio]
-    normed = [torch.where(tradable_mask, rolling_mad_norm(f, window=120, clamp_val=4.0), torch.zeros_like(f)) for f in feats]
-    return torch.stack(normed, dim=1)
+    normed = [cs_zscore(f, tradable_mask=tradable_mask, clamp_val=3.5) for f in feats]
+    out = torch.stack(normed, dim=1)
+    return torch.nan_to_num(out, nan=0.0, posinf=3.5, neginf=-3.5) * tradable_mask.unsqueeze(1).to(out.dtype)

@@ -120,7 +120,7 @@ def get_track_compliance_alerts(
     # 1) Deployment gate warning (if not DEPLOY_AI)
     gate = (audit_checks or {}).get("deployment_gate") or {}
     g_status = str(gate.get("status") or (sig or {}).get("metadata", {}).get("deployment_status") or "")
-    if g_status == "USE_BASELINE":
+    if g_status in ("USE_BASELINE", "BASELINE_RECOMMENDED"):
         alerts.append({
             "level": "error",
             "tag": "门控禁投",

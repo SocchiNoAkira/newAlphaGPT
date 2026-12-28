@@ -41,7 +41,18 @@ def test_real_capital_simulator_m5_drag_and_low_price_substitute():
 
 
 def test_real_capital_simulator_unaffordable_warning():
-    sig_1a = _load_sig("etf_global_macro")
+    # Deterministic signal containing 511260.SH (~¥13,476 per 100-share lot)
+    sig_1a = {
+        "track_id": "etf_global_macro",
+        "track_name": "方案1A · 全球大类核心ETF轮动专线",
+        "signal_date": "2026-12-24",
+        "target_weights": {"511260.SH": 0.5, "510300.SH": 0.5},
+        "candidate_scores": [
+            {"code": "511260.SH", "name": "十年国债ETF", "category": "固收避险", "score": 0.0, "rank": 1, "raw_close": 134.76, "risk_status": "PASS", "note": "固收避险港湾"},
+            {"code": "510300.SH", "name": "沪深300ETF", "category": "A股宽基", "score": 0.8, "rank": 2, "raw_close": 4.05, "risk_status": "PASS", "note": "入选"},
+        ],
+        "market_rules": {"lot_size": 100, "buy_fee_rate": 0.0002, "sell_fee_rate": 0.0002, "slippage_rate": 0.0001},
+    }
     # 511260.SH is ~¥13,476 per 100-share lot -> ¥8,000 cannot buy 1 lot without sub!
     plan = simulate_real_capital_plan(sig_1a, capital=8_000, m5_waived=False, use_low_price_sub=False)
     assert len(plan["unaffordable_items"]) >= 1

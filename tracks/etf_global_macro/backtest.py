@@ -75,6 +75,8 @@ def compute_target_weights_1a(
     weighting: str = "equal",
     apply_qdii_filter: bool = True,
     dropout_indices: set[int] | None = None,
+    overheat_z_col: np.ndarray | None = None,
+    overheat_z_cap: float | None = None,
 ) -> tuple[np.ndarray, set[int], dict[str, Any]]:
     """Single source of truth for Track 1A target weights (shared by backtest AND signal_generator!)."""
     cfg = panel["cfg"]
@@ -133,6 +135,10 @@ def compute_target_weights_1a(
             slot_w = 1.0 / max(top_k, 1)
             for i in active_chosen:
                 new_w[i] = slot_w
+        if overheat_z_col is not None and overheat_z_cap is not None:
+            for i in active_chosen:
+                if np.isfinite(overheat_z_col[i]) and overheat_z_col[i] > overheat_z_cap:
+                    new_w[i] *= 0.70
 
     harbor_weight = max(0.0, 1.0 - new_w.sum())
     if harbor_weight > 1e-6:
@@ -158,8 +164,11 @@ def simulate_rotation_weights(
     apply_qdii_filter: bool = True,
     dropout_indices: set[int] | None = None,
     record_trades: bool = False,
+    phase_offset: int = 0,
+    overheat_z_mat: np.ndarray | None = None,
+    overheat_z_cap: float | None = None,
 ) -> dict[str, Any]:
-    """Exact day-by-day rotation simulator with natural weight drift & shared decision helper."""
+    """Exact day-by-day rotation simulator with natural weight drift, staggered biweekly tranching & shared decision helper."""
     cfg = panel["cfg"]
     rules = cfg["rules"]
     codes: list[str] = panel["codes"]
@@ -178,6 +187,10 @@ def simulate_rotation_weights(
 
     prev_w = np.zeros(len(codes), dtype=np.float64)
     prev_w[cash_idx] = 1.0
+    w_tr0 = np.zeros(len(codes), dtype=np.float64); w_tr0[cash_idx] = 1.0
+    w_tr1 = np.zeros(len(codes), dtype=np.float64); w_tr1[cash_idx] = 1.0
+    held_tr0: set[int] = set()
+    held_tr1: set[int] = set()
     held_set: set[int] = set()
 
     nav_vals = [1.0]
@@ -188,26 +201,64 @@ def simulate_rotation_weights(
     capital = float(rules.get("initial_capital", 100_000.0))
 
     for t in range(start_idx, end_idx):
-        do_rebal = True
-        if rebalance_freq == "weekly" and t > start_idx and not week_end[t]:
-            do_rebal = False
-        elif rebalance_freq == "biweekly" and t > start_idx:
-            if not week_end[t]:
-                do_rebal = False
-            else:
+        oh_col = overheat_z_mat[:, t] if overheat_z_mat is not None else None
+        if rebalance_freq == "staggered_biweekly":
+            if t == start_idx:
+                w0, h0, _ = compute_target_weights_1a(
+                    score_mat[:, t], panel, t, held_set=set(),
+                    top_k=top_k, buffer_rank=buffer_rank, use_shield=use_shield,
+                    shield_ma_window=shield_ma_window, weighting=weighting,
+                    apply_qdii_filter=apply_qdii_filter, dropout_indices=dropout_indices,
+                    overheat_z_col=oh_col, overheat_z_cap=overheat_z_cap,
+                )
+                w_tr0 = w0.copy()
+                w_tr1 = w0.copy()
+                held_tr0 = set(h0)
+                held_tr1 = set(h0)
+                new_w = 0.5 * (w_tr0 + w_tr1)
+            elif week_end[t]:
                 week_cnt += 1
-                if week_cnt % 2 != 0:
-                    do_rebal = False
-
-        if do_rebal:
-            new_w, held_set, _ = compute_target_weights_1a(
-                score_mat[:, t], panel, t, held_set=held_set,
-                top_k=top_k, buffer_rank=buffer_rank, use_shield=use_shield,
-                shield_ma_window=shield_ma_window, weighting=weighting,
-                apply_qdii_filter=apply_qdii_filter, dropout_indices=dropout_indices,
-            )
+                if (week_cnt + phase_offset) % 2 == 1:
+                    w_tr0, held_tr0, _ = compute_target_weights_1a(
+                        score_mat[:, t], panel, t, held_set=held_tr0,
+                        top_k=top_k, buffer_rank=buffer_rank, use_shield=use_shield,
+                        shield_ma_window=shield_ma_window, weighting=weighting,
+                        apply_qdii_filter=apply_qdii_filter, dropout_indices=dropout_indices,
+                        overheat_z_col=oh_col, overheat_z_cap=overheat_z_cap,
+                    )
+                else:
+                    w_tr1, held_tr1, _ = compute_target_weights_1a(
+                        score_mat[:, t], panel, t, held_set=held_tr1,
+                        top_k=top_k, buffer_rank=buffer_rank, use_shield=use_shield,
+                        shield_ma_window=shield_ma_window, weighting=weighting,
+                        apply_qdii_filter=apply_qdii_filter, dropout_indices=dropout_indices,
+                        overheat_z_col=oh_col, overheat_z_cap=overheat_z_cap,
+                    )
+                new_w = 0.5 * (w_tr0 + w_tr1)
+            else:
+                new_w = 0.5 * (w_tr0 + w_tr1)
         else:
-            new_w = prev_w.copy()
+            do_rebal = True
+            if rebalance_freq == "weekly" and t > start_idx and not week_end[t]:
+                do_rebal = False
+            elif rebalance_freq == "biweekly" and t > start_idx:
+                if not week_end[t]:
+                    do_rebal = False
+                else:
+                    week_cnt += 1
+                    if (week_cnt + phase_offset) % 2 != 0:
+                        do_rebal = False
+
+            if do_rebal:
+                new_w, held_set, _ = compute_target_weights_1a(
+                    score_mat[:, t], panel, t, held_set=held_set,
+                    top_k=top_k, buffer_rank=buffer_rank, use_shield=use_shield,
+                    shield_ma_window=shield_ma_window, weighting=weighting,
+                    apply_qdii_filter=apply_qdii_filter, dropout_indices=dropout_indices,
+                    overheat_z_col=oh_col, overheat_z_cap=overheat_z_cap,
+                )
+            else:
+                new_w = prev_w.copy()
 
         delta_w = new_w - prev_w
         turnover = float(np.abs(delta_w).sum() / 2.0)
@@ -248,6 +299,12 @@ def simulate_rotation_weights(
         w_after = new_w * (1.0 + r_vec)
         w_sum = float(w_after.sum())
         prev_w = w_after / w_sum if w_sum > 1e-9 else new_w
+        if rebalance_freq == "staggered_biweekly":
+            for wt_arr in (w_tr0, w_tr1):
+                wa = wt_arr * (1.0 + r_vec)
+                ws = float(wa.sum())
+                if ws > 1e-9:
+                    wt_arr[:] = wa / ws
 
     nav_s = pd.Series(nav_vals[1:], index=nav_dates[1:])
     to_s = pd.Series(turnovers, index=nav_dates[1:])
@@ -272,7 +329,13 @@ def simulate_rotation_weights(
     }
 
 
-def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int) -> dict[str, dict[str, Any]]:
+def compute_baselines(
+    panel: dict[str, Any],
+    start_idx: int,
+    end_idx: int,
+    win_freq: str = "weekly",
+    win_wt: str = "equal",
+) -> dict[str, dict[str, Any]]:
     """Compute all 5 mandatory foolproof baselines across the exact same date range."""
     codes = panel["codes"]
     dates = panel["dates"]
@@ -347,12 +410,12 @@ def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int) -> di
     w_ng = np.zeros(len(codes)); w_ng[i_ndx] = 0.5; w_ng[i_gld] = 0.5
     b_ng = _run_drift_bh(w_ng, "基线3:纳指+黄金躺平")
 
-    # 4) Handcrafted 20D smooth momentum (slope * R^2) Top-2
+    # 4) Handcrafted 20D smooth momentum (slope * R^2) Top-2 (same shell!)
     from core_platform.core_utils.causal import rolling_slope_r2
     import torch
     ts20 = rolling_slope_r2(torch.tensor(np.nan_to_num(hfq_close, nan=1.0), dtype=torch.float32), window=20).numpy()
-    r_hand = simulate_rotation_weights(ts20, panel, start_idx, end_idx, top_k=2, buffer_rank=3, rebalance_freq="daily", use_shield=True, apply_qdii_filter=True)
-    r_hand["metrics"].label = "基线4:手工20日斜率Top2"
+    r_hand = simulate_rotation_weights(ts20, panel, start_idx, end_idx, top_k=2, buffer_rank=3, rebalance_freq=win_freq, weighting=win_wt, use_shield=True, apply_qdii_filter=True)
+    r_hand["metrics"].label = "基线4:手工20日斜率Top2(同壳)"
 
     # 5) Handcrafted CSI300 60D MA timing
     ma60 = _compute_ma_array(hfq_close, 60)
@@ -385,8 +448,19 @@ def score_formula_anti_cheat(
     dropout_count: int = 1,
     dominance_limit: float = 0.85,
     rng: np.random.Generator | None = None,
+    phase_offset: int = 0,
 ) -> float:
     """Ultra-fast anti-cheating RL reward: Universe Dropout + Yearly Bucket Worst-Year + Dominance Penalty."""
+    if rebalance_freq == "staggered_biweekly":
+        s0 = score_formula_anti_cheat(
+            score_mat, panel, start_idx, end_idx, rebalance_freq="biweekly", weighting=weighting,
+            dropout_count=dropout_count, dominance_limit=dominance_limit, rng=rng, phase_offset=0,
+        )
+        s1 = score_formula_anti_cheat(
+            score_mat, panel, start_idx, end_idx, rebalance_freq="biweekly", weighting=weighting,
+            dropout_count=0, dominance_limit=dominance_limit, rng=None, phase_offset=1,
+        )
+        return float(0.5 * (s0 + s1))
     c_data = _prepare_panel_cache(panel, int(panel["cfg"]["rules"]["shield_ma_window"]))
     codes = panel["codes"]
     risky_idxs = c_data["risky_idxs"]
@@ -420,8 +494,8 @@ def score_formula_anti_cheat(
     if n_days <= 0:
         return -5.0
 
-    # Precompute rebalance day offsets (cacheable per frequency & slice)
-    rk_key = ("_rebal_ks", rebalance_freq, start_idx, end_idx)
+    # Precompute rebalance day offsets (cacheable per frequency, phase & slice)
+    rk_key = ("_rebal_ks", rebalance_freq, int(phase_offset), start_idx, end_idx)
     rk_cached = c_data.get(rk_key)
     if rk_cached is None:
         if rebalance_freq == "weekly":
@@ -432,7 +506,7 @@ def score_formula_anti_cheat(
             for k in range(1, n_days):
                 if week_end[start_idx + k]:
                     wk_cnt += 1
-                    if wk_cnt % 2 == 0:
+                    if (wk_cnt + phase_offset) % 2 == 0:
                         rebal_ks.append(k)
         else:
             rebal_ks = list(range(n_days))

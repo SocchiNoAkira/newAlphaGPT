@@ -953,7 +953,7 @@ else:
         "📈 净值与基线对比",
         "🎯 最新信号与持仓",
         "💰 本金与免五实盘试算器",
-        "🧠 冠军专家团公式",
+        "🧠 V2 裁判配权与专家公式",
         "🧾 逐笔交易流水",
         "📨 日报预览",
     ])
@@ -1114,13 +1114,78 @@ else:
     with tab3:
         f_h1, f_h2 = st.columns([3.5, 1.8], vertical_alignment="center")
         with f_h1:
-            st.markdown('<div class="section-title">🧠 冠军专家团公式（透明可解释，绝不黑箱）</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-title">🧠 V2 裁判配权与冠军专家团公式（透明可解释，绝不黑箱）</div>', unsafe_allow_html=True)
         with f_h2:
             render_inline_glossary_popover(
-                "❓ 啥是 AI 专家团公式？靠谱吗？",
-                ["ai_ensemble", "blind_test", "baseline"],
-                intro="理性看待 AI 公式的作用与边界：",
+                "❓ 啥是三选手与数学裁判？",
+                ["v2_referee", "staggered_rebal", "ai_ensemble", "blind_test", "baseline"],
+                intro="看懂 V2 架构如何防过拟合与分配投票权：",
             )
+
+        ref_live = audit.get("v2_referee_live") or {}
+        if ref_live.get("weights"):
+            rw = ref_live["weights"]
+            r_sh = ref_live.get("oof_mean_sharpes") or {}
+            render_kpi_row([
+                {"label": "选手 A · 短公式 RL 权重", "value": f"{rw.get('A', 0):.1%}", "sub": f"OOF 夏普 {r_sh.get('A', 0):+.2f}", "tone": "info"},
+                {"label": "选手 B · Ridge+GBDT 权重", "value": f"{rw.get('B', 0):.1%}", "sub": f"OOF 夏普 {r_sh.get('B', 0):+.2f}", "tone": "good"},
+                {"label": "选手 C · 经典先验 权重", "value": f"{rw.get('C', 0):.1%}", "sub": f"OOF 夏普 {r_sh.get('C', 0):+.2f}", "tone": "warn"},
+                {"label": "单选手封顶上限", "value": f"{ref_live.get('max_weight', 1.0):.0%}", "sub": "防押宝单一选手", "tone": "neutral"},
+            ])
+            render_callout("info", "⚖️ 轻量数学裁判结论（零神经网络元模型）", str(ref_live.get("explanation_cn", "")))
+
+            c_oos = audit.get("v2_contestants_oos_test") or {}
+            if c_oos:
+                st.markdown('<div class="section-title">🏁 2024–至今 滚动盲测 · 三选手同台成绩单</div>', unsafe_allow_html=True)
+                c_name_map = {
+                    "V2_blend": "V2 裁判融合总策略",
+                    "A_rl_short": "选手 A: 短公式 RL (OOS)",
+                    "B_ridge_gbdt": "选手 B: Ridge+GBDT (OOS)",
+                    "C_prior_same_shell": "选手 C: 经典先验 (同壳)",
+                }
+                c_rows = []
+                for ck in ("V2_blend", "A_rl_short", "B_ridge_gbdt", "C_prior_same_shell"):
+                    cm = c_oos.get(ck)
+                    if not cm:
+                        continue
+                    c_rows.append({
+                        "选手": c_name_map.get(ck, ck),
+                        "盲测总收益": f"{cm.get('total_return', 0):+.2%}",
+                        "盲测年化": f"{cm.get('ann_return', 0):+.2%}",
+                        "盲测夏普": round(float(cm.get('sharpe', 0)), 3),
+                        "最大回撤": f"{cm.get('max_drawdown', 0):.2%}",
+                        "年化换手": f"{cm.get('ann_turnover', 0):.1f}x",
+                    })
+                st.dataframe(pd.DataFrame(c_rows), width="stretch", hide_index=True)
+
+            ref_hist = audit.get("v2_referee_history") or []
+            if ref_hist:
+                st.markdown('<div class="section-title">🗓️ 逐年滚动裁判权重演变（严格仅看该年份之前数据）</div>', unsafe_allow_html=True)
+                rh_rows = []
+                for h_item in ref_hist:
+                    hw = h_item.get("weights") or {}
+                    hs = h_item.get("oof_mean_sharpes") or {}
+                    rh_rows.append({
+                        "OOS年份": h_item.get("oos_year"),
+                        "训练截止": h_item.get("fit_end_date"),
+                        "A权重": f"{hw.get('A', 0):.1%}",
+                        "B权重": f"{hw.get('B', 0):.1%}",
+                        "C权重": f"{hw.get('C', 0):.1%}",
+                        "OOF夏普(A/B/C)": f"{hs.get('A', 0):+.2f} / {hs.get('B', 0):+.2f} / {hs.get('C', 0):+.2f}",
+                        "A公式数": h_item.get("ensemble_a_size", 0),
+                    })
+                st.dataframe(pd.DataFrame(rh_rows), width="stretch", hide_index=True)
+
+            ph = audit.get("phase_robustness") or {}
+            if ph:
+                st.caption(
+                    f"⏱️ 双周相位防撞运气检验：单周相位 {ph.get('biweekly_phase0_ret', 0):+.2%} (夏普 {ph.get('biweekly_phase0_sharpe', 0):.2f}) "
+                    f"｜ 双周相位 {ph.get('biweekly_phase1_ret', 0):+.2%} (夏普 {ph.get('biweekly_phase1_sharpe', 0):.2f}) "
+                    f"｜ 相位极差 {ph.get('phase_return_spread', 0):.2%} "
+                    f"｜ 交错双周 {ph.get('staggered_ret', 0):+.2%} (夏普 {ph.get('staggered_sharpe', 0):.2f})"
+                )
+
+        st.markdown('<div class="section-title">🔬 选手 A · 实盘短公式专家团</div>', unsafe_allow_html=True)
         formulas = json.loads((rdir / "ensemble_formulas.json").read_text(encoding="utf-8"))
         for i, fo in enumerate(formulas, 1):
             with st.expander(

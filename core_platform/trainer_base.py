@@ -22,7 +22,7 @@ from core_platform.core_utils.neural_blocks import (
     NewtonSchulzLowRankDecay,
     StableRankMonitor,
 )
-from core_platform.core_utils.vm_core import FormulaVocab, RPNActionMasker, RPNStackVM
+from core_platform.core_utils.vm_core import FormulaVocab, RPNActionMasker, RPNStackVM, strip_eos
 from core_platform.paths import MODELS_DIR, RUNS_DIR
 from core_platform.report_builder import build_offline_report_html
 
@@ -92,6 +92,10 @@ def train_rl_arch(
     log_every: int = 15,
     metric_label: str = "best",
     track_ranks: bool = False,
+    allow_eos: bool = False,
+    min_len: int = 2,
+    length_penalty: float = 0.0,
+    min_cs_std: float = 1e-4,
 ) -> tuple[list[tuple[float, list[int]]], dict[str, Any]]:
     """Run REINFORCE + optional LoRD formula search on CPU or CUDA GPU.
 
@@ -109,8 +113,9 @@ def train_rl_arch(
     feat_dev = feat_t.to(dev, non_blocking=(dev.type == "cuda"))
     mask_dev = mask_t.to(dev, non_blocking=(dev.type == "cuda"))
 
+    act_vocab_size = vocab.size + 1 if allow_eos else vocab.size
     model = AlphaGPTGenerator(
-        vocab_size=vocab.size,
+        vocab_size=act_vocab_size,
         max_len=f_len,
         d_model=64,
         n_head=4,
@@ -127,68 +132,106 @@ def train_rl_arch(
         else None
     )
     rank_mon = StableRankMonitor(model) if track_ranks else None
-    masker = RPNActionMasker(vocab, max_len=f_len, device=dev)
+    masker = RPNActionMasker(vocab, max_len=f_len, device=dev, allow_eos=allow_eos, min_len=min_len)
     vm = RPNStackVM(vocab)
 
     seen_cache: dict[tuple[int, ...], float] = {}
     hall_of_fame: dict[tuple[int, ...], float] = {}
     ranks_hist: list[float] = []
     ent_coef = float(tcfg["entropy_coef"])
+    mask_slice = mask_dev[:, tr_s:tr_e]
+
+    def _has_signal_variance(mat: torch.Tensor) -> bool:
+        if is_1d:
+            return float(mat[0, tr_s:tr_e].std().item()) >= min_cs_std
+        sub = mat[:, tr_s:tr_e]
+        m_f = mask_slice.to(sub.dtype)
+        cnt = m_f.sum(dim=0, keepdim=True)
+        valid_col = (cnt.squeeze(0) >= 2.0)
+        if not bool(valid_col.any().item()):
+            return float(sub.std().item()) >= min_cs_std
+        cnt_s = cnt.clamp(min=1.0)
+        mean = (sub * m_f).sum(dim=0, keepdim=True) / cnt_s
+        var = (((sub - mean) * m_f) ** 2).sum(dim=0, keepdim=True) / cnt_s
+        cs_std = torch.sqrt(var.squeeze(0).clamp(min=0.0))[valid_col].mean()
+        return float(cs_std.item()) >= min_cs_std
+
+    def _eval_mat(mat: torch.Tensor, use_drp: bool) -> float:
+        if tensor_score_fn is not None:
+            return float(tensor_score_fn(mat))
+        arr = mat[0].detach().cpu().numpy() if is_1d else mat.detach().cpu().numpy()
+        return float(score_fn(arr, rng, use_drp))  # type: ignore[misc]
 
     for step in range(steps):
         stack_h = torch.zeros(bs, dtype=torch.long, device=dev)
+        finished = torch.zeros(bs, dtype=torch.bool, device=dev)
         inp = torch.full((bs, 1), model.bos_token_id, dtype=torch.long, device=dev)
         log_probs: list[torch.Tensor] = []
         entropies: list[torch.Tensor] = []
+        active_masks: list[torch.Tensor] = []
         tokens_seq: list[torch.Tensor] = []
 
         for s in range(f_len):
+            active_now = ~finished
             logits = model(inp)
-            mask = masker.build_mask(stack_h, s)
+            mask = masker.build_mask(stack_h, s, finished=finished) if allow_eos else masker.build_mask(stack_h, s)
             dist = Categorical(logits=logits + mask)
             act = dist.sample()
             log_probs.append(dist.log_prob(act))
             entropies.append(dist.entropy())
+            active_masks.append(active_now)
             tokens_seq.append(act)
             inp = torch.cat([inp, act.unsqueeze(1)], dim=1)
             stack_h = masker.update_heights(stack_h, act)
+            if allow_eos:
+                finished = finished | (act == masker.eos_token_id)
 
         seqs_cpu = torch.stack(tokens_seq, dim=1).detach().cpu().tolist()
         rewards_list = [0.0] * bs
 
         unique_map: dict[tuple[int, ...], list[int]] = {}
         for i, seq in enumerate(seqs_cpu):
-            key = tuple(int(x) for x in seq)
+            clean = strip_eos(seq, vocab) if allow_eos else [int(x) for x in seq]
+            key = tuple(clean)
             unique_map.setdefault(key, []).append(i)
 
         use_dropout = (dropout_prob > 0.0) and (rng.random() < dropout_prob)
         for key, idxs in unique_map.items():
-            if not use_dropout and key in seen_cache:
+            if not key:
+                r_val = -5.0
+            elif not use_dropout and key in seen_cache:
                 r_val = seen_cache[key]
             else:
                 mat = vm.execute(list(key), feat_dev, tradable_mask=mask_dev)
-                if mat is None:
+                if mat is None or not _has_signal_variance(mat):
                     r_val = -5.0
                 else:
-                    sub = mat[0, tr_s:tr_e] if is_1d else mat[:, tr_s:tr_e]
-                    if float(sub.std().item()) < 1e-4:
-                        r_val = -5.0
-                    elif tensor_score_fn is not None:
-                        r_val = float(tensor_score_fn(mat))
-                    else:
-                        arr = mat[0].detach().cpu().numpy() if is_1d else mat.detach().cpu().numpy()
-                        r_val = float(score_fn(arr, rng, use_dropout))  # type: ignore[misc]
+                    r_val = _eval_mat(mat, use_dropout)
+                    if length_penalty > 0.0 and r_val > -4.5:
+                        r_val -= length_penalty * max(0, len(key) - min_len)
                 if not use_dropout:
                     seen_cache[key] = r_val
                     if r_val > hall_of_fame.get(key, -1e9):
                         hall_of_fame[key] = r_val
+                elif mat is not None and key not in seen_cache and r_val > -1.0:
+                    # Do NOT discard strong formulas discovered on dropout steps!
+                    clean_r = _eval_mat(mat, False)
+                    if length_penalty > 0.0 and clean_r > -4.5:
+                        clean_r -= length_penalty * max(0, len(key) - min_len)
+                    seen_cache[key] = clean_r
+                    if clean_r > hall_of_fame.get(key, -1e9):
+                        hall_of_fame[key] = clean_r
             for idx_b in idxs:
                 rewards_list[idx_b] = r_val
 
         rewards = torch.tensor(rewards_list, dtype=torch.float32, device=dev)
         adv = (rewards - rewards.mean()) / (rewards.std() + 1e-5)
-        pg_loss = -(torch.stack(log_probs, dim=1).sum(dim=1) * adv).mean()
-        ent_loss = -ent_coef * torch.stack(entropies, dim=1).mean()
+        active_f = torch.stack(active_masks, dim=1).to(torch.float32)
+        seq_lp = (torch.stack(log_probs, dim=1) * active_f).sum(dim=1)
+        seq_ent = (torch.stack(entropies, dim=1) * active_f).sum(dim=1)
+        pg_loss = -(seq_lp * adv).mean()
+        # Sum entropy over active steps (fixes 7x accidental shrinkage from .mean()!)
+        ent_loss = -ent_coef * seq_ent.mean()
         loss = pg_loss + ent_loss
 
         opt.zero_grad()

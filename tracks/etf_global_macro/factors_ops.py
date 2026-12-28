@@ -53,7 +53,7 @@ OPERATORS = (
     OperatorSpec("ADD", 2, lambda x, y: x + y, cn_template="({0} + {1})"),
     OperatorSpec("SUB", 2, lambda x, y: x - y, cn_template="({0} - {1})"),
     OperatorSpec("MUL", 2, lambda x, y: x * y, cn_template="({0} × {1})"),
-    OperatorSpec("DIV", 2, lambda x, y: x / torch.where(y >= 0, torch.clamp(y, min=1e-4), torch.clamp(y, max=-1e-4)), cn_template="({0} ÷ {1})"),
+    OperatorSpec("DIV", 2, lambda x, y: x / (torch.abs(y) + 1.0), cn_template="({0} ÷ (|{1}|+1))"),
     OperatorSpec("NEG", 1, lambda x: -x, cn_template="反向[{0}]"),
     OperatorSpec("ABS", 1, torch.abs, cn_template="绝对值[{0}]"),
     OperatorSpec("GATE", 3, lambda c, x, y: torch.where(c > 0, x, y), cn_template="若({0}>0)取({1})否则取({2})"),
@@ -126,22 +126,28 @@ def compute_features_1a(raw_dict: dict[str, torch.Tensor], tradable_mask: torch.
     amt_ratio = amt / (amt_ma20 + 1.0) - 1.0
     close_pos = (c - l) / (h - l + 1e-6) - 0.5
 
-    # Causal rolling MAD normalization (120-day trailing window, zero look-ahead!)
-    feats = torch.stack([
-        rolling_mad_norm(ret_5, window=120),
-        rolling_mad_norm(ret_20, window=120),
-        rolling_mad_norm(ret_60, window=120),
-        rolling_mad_norm(trend_score_20, window=120),
-        rolling_mad_norm(ma_dev_20, window=120),
-        rolling_mad_norm(ma_dev_60, window=120),
-        rolling_mad_norm(vol_20, window=120),
-        rolling_mad_norm(down_vol_20, window=120),
-        rolling_mad_norm(sharpe_20, window=120),
-        rolling_mad_norm(dd_20, window=120),
-        rolling_mad_norm(amt_ratio, window=120),
-        torch.clamp(close_pos * 2.0, -1.0, 1.0),
-    ], dim=1)
+    # V2: Masked cross-sectional z-score across tradable ETFs (preserves ranking, zero look-ahead!)
+    raw_feats = [
+        ret_5, ret_20, ret_60, trend_score_20, ma_dev_20, ma_dev_60,
+        vol_20, down_vol_20, sharpe_20, dd_20, amt_ratio, close_pos,
+    ]
+    feats = torch.stack(
+        [cs_zscore(f, tradable_mask=tradable_mask, clamp_val=3.5) for f in raw_feats],
+        dim=1,
+    )
 
-    feats = torch.nan_to_num(feats, nan=0.0, posinf=5.0, neginf=-5.0)
+    feats = torch.nan_to_num(feats, nan=0.0, posinf=3.5, neginf=-3.5)
     mask_f = tradable_mask.unsqueeze(1).to(feats.dtype)
     return feats * mask_f
+
+
+def compute_overheat_z_1a(
+    raw_dict: dict[str, torch.Tensor],
+    tradable_mask: torch.Tensor,
+    window: int = 120,
+) -> torch.Tensor:
+    """Optional strictly-causal self-thermal overheat brake (outer throttle, separate from ranking features)."""
+    c = _fill_pre_ipo_with_first_valid(raw_dict["hfq_close"])
+    ret_20 = _safe_log_ret(c, 20)
+    z = rolling_mad_norm(ret_20, window=window, clamp_val=5.0)
+    return torch.nan_to_num(z, nan=0.0) * tradable_mask.to(z.dtype)

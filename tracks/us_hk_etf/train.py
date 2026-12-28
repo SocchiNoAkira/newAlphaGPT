@@ -1,6 +1,7 @@
-"""Offline specialist trainer for Track 5A (us_hk_etf) -> 6-file traceable bundle."""
+"""V2 Phase 2 Trainer for Track 5A (us_hk_etf): 3-contestant + capped referee + expanding OOS."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import numpy as np
@@ -8,14 +9,22 @@ import pandas as pd
 import torch
 
 from core_platform.core_utils.causal import assert_no_lookahead
+from core_platform.core_utils.v2_engine import (
+    ContestantBModel,
+    blend_contestant_scores,
+    build_expanding_oos_schedule,
+    build_live_fit_spec,
+    compute_forward_rank_target,
+    compute_prior_score_5a,
+    compute_referee_weights,
+)
 from core_platform.core_utils.validation import (
-    build_walk_forward_folds,
     compute_wf_objective,
     evaluate_deployment_gate,
     rank_average_scores,
     select_diverse_ensemble,
 )
-from core_platform.core_utils.vm_core import RPNStackVM, decode_rpn, explain_formula_cn, tokens_to_rpn_str
+from core_platform.core_utils.vm_core import RPNStackVM, decode_rpn, explain_formula_cn, strip_eos, tokens_to_rpn_str
 from core_platform.data_sources.snapshot_manager import SnapshotManager
 from core_platform.trainer_base import (
     date_idx,
@@ -26,7 +35,7 @@ from core_platform.trainer_base import (
 )
 from tracks.us_hk_etf.backtest import compute_baselines, fast_score_us, simulate_us_rotation
 from tracks.us_hk_etf.data_fetcher import load_aligned_panel
-from tracks.us_hk_etf.factors_ops import VOCAB_5A, compute_features_5a
+from tracks.us_hk_etf.factors_ops import FEATURE_NAMES_5A, VOCAB_5A, compute_features_5a
 
 
 def _build_raw_tensors(panel: dict[str, Any]) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
@@ -44,45 +53,57 @@ def _combine_scores(mats: list[np.ndarray], mask_np: np.ndarray) -> np.ndarray:
     return rank_average_scores(mats, mask_np)
 
 
+def _risky_only_mask(panel: dict[str, Any]) -> np.ndarray:
+    mask = panel["tradable_mask"].copy()
+    risky_set = set(panel["cfg"]["risky_codes"])
+    for i, c in enumerate(panel["codes"]):
+        if c not in risky_set:
+            mask[i, :] = False
+    return mask
+
+
 def run_training(
     seed: int = 42,
     steps_override: int | None = None,
     n_seeds: int = 3,
     device: str = "auto",
 ) -> dict[str, Any]:
+    t0_all = time.time()
     panel = load_aligned_panel(offline_only=True)
     cfg, dates = panel["cfg"], panel["dates"]
     raw_dict, mask_t = _build_raw_tensors(panel)
     dev = resolve_device(device)
 
     la = assert_no_lookahead(compute_features_5a, raw_dict, mask_t, check_idx=800, atol=1e-5)
-    print(f"[5A Audit] Look-ahead test: passed={la['passed']} | max_diff={la['max_diff_mutated_future']} | device={describe_device(dev)}")
+    print(f"[5A-V2 Audit] Look-ahead test: passed={la['passed']} | max_diff={la['max_diff_mutated_future']} | device={describe_device(dev)}")
     if not la["passed"]:
         raise RuntimeError(f"Track 5A failed anti-lookahead: {la}")
 
     feat_t = compute_features_5a(raw_dict, mask_t)
+    feat_np = feat_t.detach().cpu().numpy()
+    risky_mask_np = _risky_only_mask(panel)
+    hfq_open_np = panel["hfq_open"].values.T.astype(np.float64)
+    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, risky_mask_np, horizons=(10,), weights=(1.0,))
+
     sp = cfg["splits"]
     tr_s, tr_e = date_idx(dates, sp["train_start"]), date_idx(dates, sp["train_end"], True)
     va_s, va_e = date_idx(dates, sp["val_start"]), date_idx(dates, sp["val_end"], True)
     te_s, te_e = date_idx(dates, sp["test_start"]), date_idx(dates, sp["test_end"], True)
-    folds = build_walk_forward_folds(dates, sp["train_start"], sp["val_end"], embargo_days=5)
-    wf_s, wf_e = folds[0]["val_s"], folds[-1]["val_e"]
 
-    tcfg = cfg["training"]
-    steps = steps_override or int(tcfg["steps_per_arch"])
+    purge_days = 21
+    oos_schedule = build_expanding_oos_schedule(dates, sp["train_start"], oos_years=(2024, 2025, 2026), purge_days=purge_days, n_internal_folds=3)
+    live_spec = build_live_fit_spec(dates, sp["train_start"], purge_days=purge_days, n_internal_folds=3)
+
+    tcfg = dict(cfg["training"])
+    tcfg["batch_size"] = min(int(tcfg.get("batch_size", 128)), 96)
+    steps = steps_override if steps_override else 18
     seeds = [seed + i * 983 for i in range(max(1, n_seeds))]
-    max_size = int(tcfg["ensemble_max_size"])
-    max_corr = float(tcfg["ensemble_max_corr"])
-    mask_np = panel["tradable_mask"]
     vm = RPNStackVM(VOCAB_5A)
 
-    def _score_us(arr: np.ndarray, _rng: np.random.Generator, _drop: bool) -> float:
-        return fast_score_us(arr, panel, tr_s, tr_e)
-
-    def _make_wf_eval(freq: str, wt: str):
+    def _make_wf_eval(folds_list: list[dict[str, Any]], freq: str, wt: str):
         def _eval(score_mat: np.ndarray) -> dict[str, Any]:
             fm, fd_list, rets_p = [], [], []
-            for fd in folds:
+            for fd in folds_list:
                 sv = simulate_us_rotation(score_mat, panel, fd["val_s"], fd["val_e"], rebalance_freq=freq, weighting=wt)
                 md = sv["metrics"].to_dict()
                 fm.append(md)
@@ -95,105 +116,195 @@ def run_training(
             return agg
         return _eval
 
-    print(f"[5A Train] Running {len(seeds)} seeds ({seeds}) x {steps} steps on {describe_device(dev)}, 3-fold Walk-Forward ...")
-    pooled_cands, seed_runs, score_cache = [], [], {}
-    for sd in seeds:
-        top_l, _ = train_rl_arch(
-            track_tag="5A", arch="looped", vocab=VOCAB_5A, feat_t=feat_t, mask_t=mask_t,
-            tr_s=tr_s, tr_e=tr_e, tcfg=tcfg, seed=sd, steps=steps,
-            score_fn=_score_us, device=dev, top_n=45,
-        )
-        top_s, _ = train_rl_arch(
-            track_tag="5A", arch="standard", vocab=VOCAB_5A, feat_t=feat_t, mask_t=mask_t,
-            tr_s=tr_s, tr_e=tr_e, tcfg=tcfg, seed=sd + 101, steps=steps,
-            score_fn=_score_us, device=dev, top_n=45,
-        )
-        sd_cands = []
-        for tr_sc, toks, arch_n in [(sc, t, "looped+LoRD") for sc, t in top_l] + [(sc, t, "standard") for sc, t in top_s]:
-            k = tuple(toks)
-            if k not in score_cache:
-                mt = vm.execute(toks, feat_t, tradable_mask=mask_t)
-                if mt is None:
+    prior_mat = compute_prior_score_5a(feat_np, risky_mask_np, FEATURE_NAMES_5A)
+    pre24_folds = oos_schedule[0]["internal_folds"]
+    best_cfg, best_sc = ("staggered_biweekly", "equal"), -1e9
+    for freq in ("weekly", "staggered_biweekly"):
+        for wt in ("equal", "inv_vol"):
+            ev_c = _make_wf_eval(pre24_folds, freq, wt)(prior_mat)
+            print(f"  [5A-V2 Shell Race <=2023] freq={freq:18s} wt={wt:7s} | prior_wf={ev_c['wf_score']:.3f} | sh={ev_c['mean_sharpe']:.3f} | to={ev_c['mean_turnover']:.1f}x")
+            if ev_c["wf_score"] > best_sc:
+                best_sc, best_cfg = ev_c["wf_score"], (freq, wt)
+    win_freq, win_wt = best_cfg
+    print(f"[5A-V2 Shell Selected] freq={win_freq} | wt={win_wt} (strictly <= {oos_schedule[0]['fit_end_date']})")
+
+    def _fit_one_window(spec: dict[str, Any], label: str, capture_seed_runs: bool = False) -> dict[str, Any]:
+        fit_s, fit_e = spec["fit_s"], spec["fit_e"]
+        in_folds = spec["internal_folds"]
+        wf_s_in, wf_e_in = in_folds[0]["val_s"], in_folds[-1]["val_e"]
+        rl_end = in_folds[0]["train_e"]
+        wf_eval_fn = _make_wf_eval(in_folds, win_freq, win_wt)
+
+        def _score_us_rl(arr: np.ndarray, _rng: np.random.Generator, _drop: bool) -> float:
+            return fast_score_us(arr, panel, fit_s, rl_end)
+
+        pooled_cands, seed_runs_out, arch_info_out, score_cache = [], [], [], {}
+        for sd in seeds:
+            top_l, info_l = train_rl_arch(
+                track_tag=f"5A-V2:{label}", arch="looped", vocab=VOCAB_5A, feat_t=feat_t, mask_t=mask_t,
+                tr_s=fit_s, tr_e=rl_end, tcfg=tcfg, seed=sd, steps=steps,
+                score_fn=_score_us_rl, device=dev, top_n=40, log_every=max(steps, 10),
+                allow_eos=True, min_len=2, length_penalty=0.03,
+            )
+            top_s, info_s = train_rl_arch(
+                track_tag=f"5A-V2:{label}", arch="standard", vocab=VOCAB_5A, feat_t=feat_t, mask_t=mask_t,
+                tr_s=fit_s, tr_e=rl_end, tcfg=tcfg, seed=sd + 101, steps=steps,
+                score_fn=_score_us_rl, device=dev, top_n=40, log_every=max(steps, 10),
+                allow_eos=True, min_len=2, length_penalty=0.03,
+            )
+            arch_info_out.extend([{**info_l, "seed": sd}, {**info_s, "seed": sd}])
+            sd_cands = []
+            for tr_sc, toks, arch_n in [(sc, t, "looped+LoRD") for sc, t in top_l] + [(sc, t, "standard") for sc, t in top_s]:
+                clean_t = strip_eos(toks, VOCAB_5A)
+                k = tuple(clean_t)
+                if not k:
                     continue
-                score_cache[k] = mt.detach().cpu().numpy()
-            item = {"tokens": toks, "arch": arch_n, "train_score": round(tr_sc, 4), "mat": score_cache[k], "seed": sd}
-            sd_cands.append(item)
-            pooled_cands.append(item)
-        sd_ch, sd_ev = select_diverse_ensemble(sd_cands, _make_wf_eval("weekly", "equal"), lambda ms: _combine_scores(ms, mask_np), mask_np, wf_s, wf_e, max_size=max_size, max_ret_corr=max_corr, max_score_corr=0.80, min_val_sharpe=0.25)
-        sd_ens = _combine_scores([x["mat"] for x in sd_ch], mask_np) if sd_ch else np.zeros_like(mask_np, dtype=float)
-        sd_tm = simulate_us_rotation(sd_ens, panel, te_s, te_e, rebalance_freq="weekly", weighting="equal")["metrics"]
-        seed_runs.append({
-            "seed": sd, "wf_score": sd_ev["wf_score"], "val_sharpe": sd_ev["mean_sharpe"],
-            "test_return": sd_tm.total_return, "test_sharpe": sd_tm.sharpe,
-            "test_max_dd": sd_tm.max_drawdown, "ensemble_size": len(sd_ch),
+                if k not in score_cache:
+                    mt = vm.execute(clean_t, feat_t, tradable_mask=mask_t)
+                    if mt is None:
+                        continue
+                    score_cache[k] = mt.detach().cpu().numpy()
+                item = {"tokens": clean_t, "arch": arch_n, "train_score": round(tr_sc, 4), "mat": score_cache[k], "seed": sd}
+                sd_cands.append(item)
+                pooled_cands.append(item)
+            if capture_seed_runs:
+                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, lambda ms: _combine_scores(ms, risky_mask_np), risky_mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.10)
+                seed_runs_out.append({"seed": sd, "wf_score": sd_ev["wf_score"], "val_sharpe": sd_ev["mean_sharpe"], "ensemble_size": len(sd_ch)})
+
+        chosen_a, ev_a = select_diverse_ensemble(pooled_cands, wf_eval_fn, lambda ms: _combine_scores(ms, risky_mask_np), risky_mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.65, max_score_corr=0.78, min_val_sharpe=0.15)
+        mat_a = _combine_scores([x["mat"] for x in chosen_a], risky_mask_np) if chosen_a else prior_mat.copy()
+
+        b_oof_sharpes: list[float] = []
+        for fd in in_folds:
+            mb_f = ContestantBModel.fit(feat_np, risky_mask_np, target_np, valid_tmask, fd["train_s"], fd["train_e"], FEATURE_NAMES_5A, purge_days=12, seed=seed)
+            pb_f = mb_f.predict_rank_matrix(feat_np, risky_mask_np)
+            sb_f = simulate_us_rotation(pb_f, panel, fd["val_s"], fd["val_e"], rebalance_freq=win_freq, weighting=win_wt)
+            b_oof_sharpes.append(float(sb_f["metrics"].sharpe))
+        model_b = ContestantBModel.fit(feat_np, risky_mask_np, target_np, valid_tmask, fit_s, fit_e, FEATURE_NAMES_5A, purge_days=12, seed=seed)
+        mat_b = model_b.predict_rank_matrix(feat_np, risky_mask_np)
+
+        c_oof_sharpes = [
+            float(simulate_us_rotation(prior_mat, panel, fd["val_s"], fd["val_e"], rebalance_freq=win_freq, weighting=win_wt)["metrics"].sharpe)
+            for fd in in_folds
+        ]
+        a_oof_sharpes = [float(x) for x in ev_a.get("fold_sharpes", [])]
+
+        referee = compute_referee_weights(
+            {"A": a_oof_sharpes, "B": b_oof_sharpes, "C": c_oof_sharpes},
+            prior_weights=(0.15, 0.25, 0.60), beta=1.5, shrink=0.35, max_weight=0.65, c_soft_floor=-0.10,
+        )
+        print(f"  [5A-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} -> W={referee['weights']}")
+        return {
+            "chosen_a": chosen_a, "ev_a": ev_a, "mat_a": mat_a,
+            "model_b": model_b, "mat_b": mat_b,
+            "mat_c": prior_mat, "referee": referee,
+            "seed_runs": seed_runs_out, "arch_info": arch_info_out,
+        }
+
+    stitched_a, stitched_b, stitched_c, stitched_v2 = prior_mat.copy(), prior_mat.copy(), prior_mat.copy(), prior_mat.copy()
+    referee_history: list[dict[str, Any]] = []
+    first_fit: dict[str, Any] | None = None
+
+    print(f"[5A-V2 Train] Purged expanding OOS schedule: {[s['year'] for s in oos_schedule]} (purge={purge_days}d), {len(seeds)} seeds x {steps} steps ...")
+    for idx_s, spec in enumerate(oos_schedule):
+        res_y = _fit_one_window(spec, str(spec["year"]), capture_seed_runs=(idx_s == 0))
+        if idx_s == 0:
+            first_fit = res_y
+        ts_y, te_y = spec["test_s"], spec["test_e"]
+        stitched_a[:, ts_y : te_y + 1] = res_y["mat_a"][:, ts_y : te_y + 1]
+        stitched_b[:, ts_y : te_y + 1] = res_y["mat_b"][:, ts_y : te_y + 1]
+        stitched_c[:, ts_y : te_y + 1] = res_y["mat_c"][:, ts_y : te_y + 1]
+        blend_y = blend_contestant_scores({"A": res_y["mat_a"], "B": res_y["mat_b"], "C": res_y["mat_c"]}, res_y["referee"]["weights"], risky_mask_np)
+        stitched_v2[:, ts_y : te_y + 1] = blend_y[:, ts_y : te_y + 1]
+        referee_history.append({
+            "oos_year": spec["year"], "fit_end_date": spec["fit_end_date"],
+            "test_range": f"{spec['test_start_date']}~{spec['test_end_date']}",
+            "weights": res_y["referee"]["weights"], "oof_mean_sharpes": res_y["referee"]["oof_mean_sharpes"],
+            "ensemble_a_size": len(res_y["chosen_a"]),
         })
 
-    best_cfg, best_obj, best_chosen, best_wf_eval = ("weekly", "equal"), -1e9, [], {}
-    for freq in ("weekly", "biweekly"):
-        for wt in ("equal", "inv_vol"):
-            ch_c, ev_c = select_diverse_ensemble(pooled_cands, _make_wf_eval(freq, wt), lambda ms: _combine_scores(ms, mask_np), mask_np, wf_s, wf_e, max_size=max_size, max_ret_corr=max_corr, max_score_corr=0.80, min_val_sharpe=0.25)
-            if not ch_c:
-                continue
-            print(f"  [5A WF Race] freq={freq:8s} wt={wt:7s} | k={len(ch_c)} | wf={ev_c['wf_score']:.3f} | mean_sh={ev_c['mean_sharpe']:.3f} | to={ev_c['mean_turnover']:.1f}x")
-            if ev_c["wf_score"] > best_obj:
-                best_obj, best_cfg, best_chosen, best_wf_eval = ev_c["wf_score"], (freq, wt), ch_c, ev_c
+    live_res = _fit_one_window(live_spec, "LIVE", capture_seed_runs=False)
+    assert first_fit is not None
+    pre24_blend = blend_contestant_scores({"A": first_fit["mat_a"], "B": first_fit["mat_b"], "C": first_fit["mat_c"]}, first_fit["referee"]["weights"], risky_mask_np)
+    stitched_a[:, :te_s] = first_fit["mat_a"][:, :te_s]
+    stitched_b[:, :te_s] = first_fit["mat_b"][:, :te_s]
+    stitched_c[:, :te_s] = first_fit["mat_c"][:, :te_s]
+    stitched_v2[:, :te_s] = pre24_blend[:, :te_s]
 
-    win_freq, win_wt = best_cfg
-    ens_mat = _combine_scores([c["mat"] for c in best_chosen], mask_np)
-
-    bl_fm, bl_det = [], []
-    for fd in folds:
-        sb = compute_baselines(panel, fd["val_s"], fd["val_e"])["spy"]
+    bl_fm, wf_v2_fm, bl_det = [], [], []
+    for fd in pre24_folds:
+        sv = simulate_us_rotation(pre24_blend, panel, fd["val_s"], fd["val_e"], rebalance_freq=win_freq, weighting=win_wt)
+        sb = simulate_us_rotation(prior_mat, panel, fd["val_s"], fd["val_e"], rebalance_freq=win_freq, weighting=win_wt)
+        wf_v2_fm.append(sv["metrics"].to_dict())
         bl_fm.append(sb["metrics"].to_dict())
-        bl_det.append({"bl_return": sb["metrics"].total_return, "bl_sharpe": sb["metrics"].sharpe})
-    wf_bl = compute_wf_objective(bl_fm, to_cap=10.0, to_pen=0.06, dom_cap=1.10)
-    wf_bl["label"] = "标普500一直拿着(SPY)"
-    for fd_d, bld in zip(best_wf_eval.get("fold_details", []), bl_det):
-        fd_d.update(bld)
+        bl_det.append({"name": fd["name"], "val_range": f"{fd['val_start_date']}~{fd['val_end_date']}", "ai_return": sv["metrics"].total_return, "ai_sharpe": sv["metrics"].sharpe, "ai_turnover": sv["metrics"].ann_turnover, "bl_return": sb["metrics"].total_return, "bl_sharpe": sb["metrics"].sharpe})
+    wf_v2 = compute_wf_objective(wf_v2_fm, to_cap=10.0, to_pen=0.06, dom_cap=0.80)
+    wf_bl = compute_wf_objective(bl_fm, to_cap=10.0, to_pen=0.06, dom_cap=0.80)
+    wf_bl["label"] = "经典先验C(同壳)"
+    gate = evaluate_deployment_gate(wf_v2, wf_bl, first_fit["seed_runs"], min_wf_sharpe=0.30, research_only=False)
+    print(f"  [5A-V2 Gate] {gate['label']} | {gate['reason']}")
 
-    gate = evaluate_deployment_gate(best_wf_eval, wf_bl, seed_runs, min_wf_sharpe=0.30, research_only=False)
-    print(f"  [5A Gate] {gate['label']} | {gate['reason']}")
+    sim_full = simulate_us_rotation(stitched_v2, panel, tr_s, te_e, rebalance_freq=win_freq, weighting=win_wt, record_trades=True, label="AlphaGPT-V2三选手")
+    sim_train = simulate_us_rotation(stitched_v2, panel, tr_s, tr_e, rebalance_freq=win_freq, weighting=win_wt, label="AlphaGPT-V2三选手")
+    sim_val = simulate_us_rotation(stitched_v2, panel, va_s, va_e, rebalance_freq=win_freq, weighting=win_wt, label="AlphaGPT-V2三选手")
+    sim_test = simulate_us_rotation(stitched_v2, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt, label="AlphaGPT-V2三选手")
+    sim_zero = simulate_us_rotation(stitched_v2, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt, fee_override=0.0, label="AlphaGPT-V2三选手")
 
-    w_each = round(1.0 / max(len(best_chosen), 1), 4)
+    sim_te_a = simulate_us_rotation(stitched_a, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt, label="选手A:短公式RL(OOS)")
+    sim_te_b = simulate_us_rotation(stitched_b, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt, label="选手B:Ridge+GBDT(OOS)")
+    sim_te_c = simulate_us_rotation(stitched_c, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt, label="选手C:经典先验(同壳)")
+
+    p0_m = simulate_us_rotation(stitched_v2, panel, te_s, te_e, rebalance_freq="biweekly", weighting=win_wt, phase_offset=0)["metrics"]
+    p1_m = simulate_us_rotation(stitched_v2, panel, te_s, te_e, rebalance_freq="biweekly", weighting=win_wt, phase_offset=1)["metrics"]
+    ps_m = simulate_us_rotation(stitched_v2, panel, te_s, te_e, rebalance_freq="staggered_biweekly", weighting=win_wt)["metrics"]
+    phase_diag = {
+        "biweekly_phase0_ret": p0_m.total_return, "biweekly_phase0_sharpe": p0_m.sharpe,
+        "biweekly_phase1_ret": p1_m.total_return, "biweekly_phase1_sharpe": p1_m.sharpe,
+        "phase_return_spread": round(abs(p0_m.total_return - p1_m.total_return), 5),
+        "worst_phase_sharpe": min(p0_m.sharpe, p1_m.sharpe),
+        "staggered_ret": ps_m.total_return, "staggered_sharpe": ps_m.sharpe,
+    }
+
+    base_full, base_tr, base_va, base_te = compute_baselines(panel, tr_s, te_e), compute_baselines(panel, tr_s, tr_e), compute_baselines(panel, va_s, va_e), compute_baselines(panel, te_s, te_e)
+    chosen_live_a = live_res["chosen_a"]
+    w_each = round(1.0 / max(len(chosen_live_a), 1), 4)
     ensemble_formulas, arch_votes = [], {}
-    for c in best_chosen:
+    for c in chosen_live_a:
+        toks = strip_eos(c["tokens"], VOCAB_5A)
         arch_votes[c["arch"]] = arch_votes.get(c["arch"], 0) + 1
         tm = simulate_us_rotation(c["mat"], panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt)["metrics"].to_dict()
         ensemble_formulas.append({
-            "tokens": c["tokens"], "arch": c["arch"],
-            "rpn_expr": tokens_to_rpn_str(c["tokens"], VOCAB_5A),
-            "readable_expr": decode_rpn(c["tokens"], VOCAB_5A),
-            "chinese_explanation": explain_formula_cn(c["tokens"], VOCAB_5A),
+            "tokens": toks, "arch": c["arch"],
+            "rpn_expr": tokens_to_rpn_str(toks, VOCAB_5A),
+            "readable_expr": decode_rpn(toks, VOCAB_5A),
+            "chinese_explanation": explain_formula_cn(toks, VOCAB_5A),
             "weight": w_each, "train_score": c["train_score"], "val_metrics": c["val_metrics"], "test_metrics": tm,
         })
 
-    sim_full = simulate_us_rotation(ens_mat, panel, tr_s, te_e, rebalance_freq=win_freq, weighting=win_wt, record_trades=True)
-    sim_train = simulate_us_rotation(ens_mat, panel, tr_s, tr_e, rebalance_freq=win_freq, weighting=win_wt)
-    sim_val = simulate_us_rotation(ens_mat, panel, va_s, va_e, rebalance_freq=win_freq, weighting=win_wt)
-    sim_test = simulate_us_rotation(ens_mat, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt)
-    sim_zero = simulate_us_rotation(ens_mat, panel, te_s, te_e, rebalance_freq=win_freq, weighting=win_wt, fee_override=0.0)
-
-    base_full, base_tr, base_va, base_te = compute_baselines(panel, tr_s, te_e), compute_baselines(panel, tr_s, tr_e), compute_baselines(panel, va_s, va_e), compute_baselines(panel, te_s, te_e)
     metrics_by_split = {
         "train": [sim_train["metrics"].to_dict()] + [v["metrics"].to_dict() for v in base_tr.values()],
         "val": [sim_val["metrics"].to_dict()] + [v["metrics"].to_dict() for v in base_va.values()],
-        "test": [sim_test["metrics"].to_dict()] + [v["metrics"].to_dict() for v in base_te.values()],
+        "test": [sim_test["metrics"].to_dict(), sim_te_a["metrics"].to_dict(), sim_te_b["metrics"].to_dict(), sim_te_c["metrics"].to_dict()] + [v["metrics"].to_dict() for v in base_te.values()],
         "full": [sim_full["metrics"].to_dict()] + [v["metrics"].to_dict() for v in base_full.values()],
     }
-    nav_df = pd.DataFrame({"date": sim_full["nav"].index, "nav_AlphaGPT专家团": sim_full["nav"].values})
+    nav_df = pd.DataFrame({"date": sim_full["nav"].index, "nav_AlphaGPT-V2三选手": sim_full["nav"].values})
     for bres in base_full.values():
         nav_df[f"nav_{bres['metrics'].label}"] = bres["nav"].reindex(sim_full["nav"].index).ffill().bfill().values
     trades_df = pd.DataFrame(sim_full["trades"])
 
+    rw = live_res["referee"]["weights"]
     run_meta = {
         "track_id": cfg["track_id"], "track_name": cfg["track_name"],
         "snapshot_id": cfg["snapshot_id"], "snapshot_sha256": panel["manifest"]["combined_sha256"],
-        "seed": seed, "n_seeds": len(seeds), "steps_per_arch": steps,
+        "version": "v2_phase2", "seed": seed, "n_seeds": len(seeds), "steps_per_arch": steps,
         "device_used": describe_device(dev),
         "winning_arch": ", ".join(f"{k}×{v}" for k, v in arch_votes.items()),
         "winning_freq": win_freq, "winning_weighting": win_wt, "ensemble_size": len(ensemble_formulas),
-        "strategy_summary": f"USD T+0, freq={win_freq}, wt={win_wt}, MA60 shield, VIX>35 throttle, WF3折/{len(seeds)}种子",
+        "referee_weights_live": rw, "referee_explanation": live_res["referee"]["explanation_cn"],
+        "strategy_summary": f"V2三选手+裁判(A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}), USD T+0, freq={win_freq}, wt={win_wt}, VIX/利差风险代理交互, MA60+VIX>35",
         "total_cost_rate": float(cfg["rules"]["buy_fee_rate"]) + float(cfg["rules"]["slippage_rate"]),
+        "elapsed_sec": round(time.time() - t0_all, 1),
+        "arch_search_info": first_fit["arch_info"],
     }
     audit_checks = {
         "snapshot_integrity_passed": panel["manifest"]["integrity_passed"],
@@ -202,21 +313,37 @@ def run_training(
         "fee_comparison": {"passed": True, "test_zero_fee_ann_ret": sim_zero["metrics"].ann_return, "test_real_fee_ann_ret": sim_test["metrics"].ann_return},
         "dominance_ratio_full": sim_full["dominance_ratio"],
         "walk_forward": {
-            "baseline_label": wf_bl["label"],
-            "ai_wf_score": best_wf_eval.get("wf_score"),
-            "ai_mean_sharpe": best_wf_eval.get("mean_sharpe"),
-            "baseline_wf_score": wf_bl["wf_score"],
-            "baseline_mean_sharpe": wf_bl["mean_sharpe"],
-            "fold_details": best_wf_eval.get("fold_details", []),
+            "baseline_label": wf_bl["label"], "ai_wf_score": wf_v2.get("wf_score"),
+            "ai_mean_sharpe": wf_v2.get("mean_sharpe"), "baseline_wf_score": wf_bl["wf_score"],
+            "baseline_mean_sharpe": wf_bl["mean_sharpe"], "fold_details": bl_det,
         },
-        "seed_stability": seed_runs,
+        "seed_stability": first_fit["seed_runs"],
         "deployment_gate": gate,
+        "phase_robustness": phase_diag,
+        "v2_referee_history": referee_history,
+        "v2_referee_live": live_res["referee"],
+        "v2_contestants_oos_test": {
+            "V2_blend": sim_test["metrics"].to_dict(),
+            "A_rl_short": sim_te_a["metrics"].to_dict(),
+            "B_ridge_gbdt": sim_te_b["metrics"].to_dict(),
+            "C_prior_same_shell": sim_te_c["metrics"].to_dict(),
+        },
+    }
+    v2_model_payload = {
+        "version": "v2_phase2", "track_id": cfg["track_id"],
+        "feature_names": list(FEATURE_NAMES_5A), "winning_freq": win_freq, "winning_weighting": win_wt,
+        "contestant_a_formulas": ensemble_formulas,
+        "contestant_b": live_res["model_b"].to_dict(),
+        "contestant_c_spec": {"type": "prior_5a_overseas_slope_mom_lowvol"},
+        "referee": live_res["referee"],
+        "stitched_oos_referee_history": referee_history,
+        "live_fit_end_date": live_spec["fit_end_date"],
     }
     return save_track_bundle(
         track_id=cfg["track_id"], track_name=cfg["track_name"], seed=seed,
         run_meta=run_meta, audit_checks=audit_checks, ensemble_formulas=ensemble_formulas,
         metrics_by_split=metrics_by_split, nav_df=nav_df, trades_df=trades_df,
-        split_dates=sp, gate=gate,
+        split_dates=sp, gate=gate, extra_deploy_fields={"v2_model": v2_model_payload},
     )
 
 

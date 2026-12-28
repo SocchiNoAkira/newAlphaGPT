@@ -95,13 +95,22 @@ def test_select_diverse_ensemble_blocks_clones_and_never_degrades():
     assert 3 not in toks, f"Degrading formula was NOT rejected! toks={toks}"
     assert toks == [1, 4] and final_ev["wf_score"] == 1.25
 
-    gate = evaluate_deployment_gate(
+    gate_pass = evaluate_deployment_gate(
+        {"wf_score": 0.8, "mean_sharpe": 0.9},
+        {"wf_score": 0.6, "mean_sharpe": 0.7, "label": "基准"},
+        [{"val_sharpe": 0.9}, {"val_sharpe": 0.72}, {"val_sharpe": -0.1}],
+        min_wf_sharpe=0.30,
+    )
+    assert gate_pass["status"] == "DEPLOY_AI"
+
+    # Single-seed fluke (only 1/3 seeds beat baseline 0.70) MUST be downgraded to WATCHLIST!
+    gate_fluke = evaluate_deployment_gate(
         {"wf_score": 0.8, "mean_sharpe": 0.9},
         {"wf_score": 0.6, "mean_sharpe": 0.7, "label": "基准"},
         [{"val_sharpe": 0.9}, {"val_sharpe": 0.5}, {"val_sharpe": -0.1}],
         min_wf_sharpe=0.30,
     )
-    assert gate["status"] == "DEPLOY_AI"
+    assert gate_fluke["status"] == "WATCHLIST"
 
 
 def test_paper_broker_per_code_fees_c_class_zero():

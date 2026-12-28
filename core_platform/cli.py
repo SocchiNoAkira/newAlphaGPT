@@ -118,7 +118,10 @@ def main() -> None:
             print(f"[Snapshot] {tid} | integrity_passed={manifest['integrity_passed']} | symbols={manifest['symbol_count']} | sha256={manifest['combined_sha256'][:16]}...")
 
     elif args.cmd == "train":
-        targets = list(tracks.keys()) if args.all or not args.track else [args.track]
+        if args.all or not args.track:
+            targets = list(tracks.keys())
+        else:
+            targets = [t.strip() for t in args.track.split(",") if t.strip()]
         if args.parallel_tracks > 1 and len(targets) > 1:
             _run_tracks_parallel(targets, args.seed, args.seeds, args.steps, args.device, args.parallel_tracks)
             return

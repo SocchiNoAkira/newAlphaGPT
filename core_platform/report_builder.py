@@ -257,6 +257,83 @@ def build_offline_report_html(
             '</div>'
         )
 
+    # V2 Referee, Contestants OOS & Phase Robustness card
+    v2_section_html = ""
+    ref_live = audit_checks.get("v2_referee_live") or {}
+    if ref_live.get("weights"):
+        rw = ref_live["weights"]
+        r_sh = ref_live.get("oof_mean_sharpes") or {}
+        c_oos = audit_checks.get("v2_contestants_oos_test") or {}
+        c_labels = {
+            "V2_blend": "V2 裁判融合总策略",
+            "A_rl_short": "选手 A · 短公式 RL (OOS)",
+            "B_ridge_gbdt": "选手 B · Ridge+GBDT (OOS)",
+            "C_prior_same_shell": "选手 C · 经典先验 (同壳)",
+        }
+        c_rows = []
+        for ck in ("V2_blend", "A_rl_short", "B_ridge_gbdt", "C_prior_same_shell"):
+            cm = c_oos.get(ck)
+            if not cm:
+                continue
+            hl = ' style="background:#eef2ff;font-weight:700;"' if ck == "V2_blend" else ""
+            c_rows.append(
+                f"<tr{hl}><td>{html.escape(c_labels.get(ck, ck))}</td>"
+                f"<td>{cm.get('total_return', 0):+.2%}</td>"
+                f"<td>{cm.get('ann_return', 0):+.2%}</td>"
+                f"<td><b>{cm.get('sharpe', 0):.2f}</b></td>"
+                f"<td>{cm.get('max_drawdown', 0):.2%}</td>"
+                f"<td>{cm.get('ann_turnover', 0):.1f}x</td></tr>"
+            )
+        c_table = (
+            "<table><thead><tr><th>选手</th><th>盲测总收益</th><th>盲测年化</th><th>盲测夏普</th><th>最大回撤</th><th>年化换手</th></tr></thead>"
+            f"<tbody>{''.join(c_rows)}</tbody></table>"
+        ) if c_rows else ""
+
+        rh_rows = []
+        for h_item in (audit_checks.get("v2_referee_history") or []):
+            hw = h_item.get("weights") or {}
+            hs = h_item.get("oof_mean_sharpes") or {}
+            rh_rows.append(
+                f"<tr><td>{html.escape(str(h_item.get('oos_year', '')))}</td>"
+                f"<td>≤ {html.escape(str(h_item.get('fit_end_date', '')))}</td>"
+                f"<td>A={hw.get('A', 0):.0%} / B={hw.get('B', 0):.0%} / C={hw.get('C', 0):.0%}</td>"
+                f"<td>A={hs.get('A', 0):+.2f} / B={hs.get('B', 0):+.2f} / C={hs.get('C', 0):+.2f}</td>"
+                f"<td>{h_item.get('ensemble_a_size', 0)}</td></tr>"
+            )
+        rh_table = (
+            "<table><thead><tr><th>OOS 年份</th><th>严格训练截止</th><th>当年裁判权重</th><th>内部OOF夏普</th><th>A公式数</th></tr></thead>"
+            f"<tbody>{''.join(rh_rows)}</tbody></table>"
+        ) if rh_rows else ""
+
+        ph = audit_checks.get("phase_robustness") or {}
+        ph_html = ""
+        if ph:
+            ph_html = (
+                '<div style="margin-top:10px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;font-size:12.5px;">'
+                f'<b>⏱️ 双周调仓相位防撞运气检验：</b>'
+                f'单周相位 <b>{ph.get("biweekly_phase0_ret", 0):+.2%}</b> (夏普 {ph.get("biweekly_phase0_sharpe", 0):.2f}) ｜ '
+                f'双周相位 <b>{ph.get("biweekly_phase1_ret", 0):+.2%}</b> (夏普 {ph.get("biweekly_phase1_sharpe", 0):.2f}) ｜ '
+                f'相位极差 <b>{ph.get("phase_return_spread", 0):.2%}</b> ｜ '
+                f'交错双周 <b>{ph.get("staggered_ret", 0):+.2%}</b> (夏普 {ph.get("staggered_sharpe", 0):.2f})'
+                '</div>'
+            )
+
+        v2_section_html = (
+            '<div class="card">'
+            '<h2>二（V2）、三选手同台竞技与轻量数学裁判配权明细</h2>'
+            '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:10px;">'
+            f'<div style="background:#eef2ff;padding:10px 12px;border-radius:8px;border:1px solid #c7d2fe;"><b>选手 A · 短公式 RL</b><div style="font-size:20px;font-weight:800;color:#312e81;">{rw.get("A", 0):.1%}</div><div style="font-size:12px;color:#475569;">OOF夏普 {r_sh.get("A", 0):+.2f}</div></div>'
+            f'<div style="background:#ecfdf5;padding:10px 12px;border-radius:8px;border:1px solid #a7f3d0;"><b>选手 B · Ridge+GBDT</b><div style="font-size:20px;font-weight:800;color:#065f46;">{rw.get("B", 0):.1%}</div><div style="font-size:12px;color:#475569;">OOF夏普 {r_sh.get("B", 0):+.2f}</div></div>'
+            f'<div style="background:#fffbeb;padding:10px 12px;border-radius:8px;border:1px solid #fde68a;"><b>选手 C · 经典先验</b><div style="font-size:20px;font-weight:800;color:#92400e;">{rw.get("C", 0):.1%}</div><div style="font-size:12px;color:#475569;">OOF夏普 {r_sh.get("C", 0):+.2f}</div></div>'
+            '</div>'
+            f'<div style="margin:6px 0 12px;padding:10px 12px;background:#f8fafc;border-left:4px solid #2563eb;border-radius:0 8px 8px 0;font-size:13px;">{html.escape(str(ref_live.get("explanation_cn", "")))}</div>'
+            f'<div class="twrap">{c_table}</div>'
+            '<div style="height:10px;"></div>'
+            f'<div class="twrap">{rh_table}</div>'
+            f'{ph_html}'
+            '</div>'
+        )
+
     def badge(label: str, ok: bool, detail: str = "") -> str:
         bg = "#dcfce7" if ok else "#fee2e2"
         fg = "#166534" if ok else "#991b1b"
@@ -322,6 +399,7 @@ def build_offline_report_html(
     <div class="twrap">{render_metrics_table(metrics_by_split.get("train", []))}</div>
   </div>
   {p1_section_html}
+  {v2_section_html}
 
   <div class="card grid2">
     <div>

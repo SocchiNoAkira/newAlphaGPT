@@ -43,12 +43,35 @@ class FormulaVocab:
         return [0] * self.feature_count + [op.arity for op in self.operators]
 
 
-class RPNActionMasker:
-    """Tracks stack height `h` to guarantee 100.0% syntactically valid fixed-length RPN formulas."""
+def strip_eos(tokens: list[int], vocab: FormulaVocab) -> list[int]:
+    """Truncate token list at first <EOS> (>= vocab.size) or negative sentinel."""
+    out: list[int] = []
+    vsize = vocab.size
+    for t in tokens:
+        tid = int(t)
+        if tid < 0 or tid >= vsize:
+            break
+        out.append(tid)
+    return out
 
-    def __init__(self, vocab: FormulaVocab, max_len: int, device: torch.device | str | None = None) -> None:
+
+class RPNActionMasker:
+    """Tracks stack height `h` to guarantee 100.0% syntactically valid fixed- or variable-length (<EOS>) RPN formulas."""
+
+    def __init__(
+        self,
+        vocab: FormulaVocab,
+        max_len: int,
+        device: torch.device | str | None = None,
+        allow_eos: bool = False,
+        min_len: int = 2,
+    ) -> None:
         self.vocab = vocab
         self.max_len = max_len
+        self.allow_eos = bool(allow_eos)
+        self.min_len = max(1, min(int(min_len), max_len))
+        self.eos_token_id = vocab.size
+        self.action_size = vocab.size + 1 if self.allow_eos else vocab.size
         dev = torch.device(device) if device is not None else torch.device("cpu")
         self.arities = torch.tensor(vocab.arity_list, dtype=torch.long, device=dev)
         # Delta to stack height when emitting token j: features +1, unary 0, binary -1, ternary -2
@@ -61,17 +84,13 @@ class RPNActionMasker:
         self.deltas = self.deltas.to(dev)
         return self
 
-    def build_mask(self, stack_heights: torch.Tensor, step: int) -> torch.Tensor:
-        """Return additive logit mask [B, V] with 0 for legal tokens and -1e9 for illegal tokens.
-
-        Mathematical invariant to finish with h == 1 at step == max_len:
-          remaining_after = (max_len - 1) - step
-          Each remaining step can decrease h by at most 2 (if ternary op exists) and increase by at most 1.
-          Specifically, after emitting token j with new_h = h + delta_j:
-            - Must satisfy new_h >= 1 (cannot pop empty stack; actually need h >= arity_j)
-            - Minimum achievable final height: new_h - max_drop * remaining_after <= 1
-            - Maximum achievable final height: new_h + 1 * remaining_after >= 1
-        """
+    def build_mask(
+        self,
+        stack_heights: torch.Tensor,
+        step: int,
+        finished: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return additive logit mask [B, V] (or [B, V+1] when allow_eos=True) with 0 for legal and -1e9 for illegal."""
         device = stack_heights.device
         if self.arities.device != device:
             self.arities = self.arities.to(device)
@@ -86,33 +105,52 @@ class RPNActionMasker:
         a = arities.unsqueeze(0)        # [1, V]
         d = deltas.unsqueeze(0)         # [1, V]
 
-        # Enough operands currently on stack?
         can_pop = h >= a
         new_h = h + d
-
-        # Exact feasibility check:
-        # 1) Never dip below 1 operand
-        # 2) Can still shrink down to exactly 1 within remaining steps
         can_finish = (new_h - max_drop * rem_after <= 1) & (new_h >= 1)
 
         if rem_after == 0:
-            # Final token MUST leave stack height exactly 1
-            legal = can_pop & (new_h == 1)
+            legal_toks = can_pop & (new_h == 1)
         else:
-            legal = can_pop & can_finish
+            legal_toks = can_pop & can_finish
 
-        mask = torch.full((b, self.vocab.size), -1e9, device=device, dtype=torch.float32)
-        mask = torch.where(legal, torch.zeros_like(mask), mask)
-        # Safety fallback (should never fire for max_len >= 1)
-        broken = (~legal.any(dim=1))
+        if not self.allow_eos:
+            mask = torch.full((b, self.vocab.size), -1e9, device=device, dtype=torch.float32)
+            mask = torch.where(legal_toks, torch.zeros_like(mask), mask)
+            broken = ~legal_toks.any(dim=1)
+            if broken.any():
+                mask[broken, : self.vocab.feature_count] = 0.0
+            return mask
+
+        # Variable-length <EOS> mode: action space = [0..V-1, EOS=V]
+        mask = torch.full((b, self.action_size), -1e9, device=device, dtype=torch.float32)
+        fin = (
+            torch.zeros(b, dtype=torch.bool, device=device)
+            if finished is None
+            else finished.to(device=device, dtype=torch.bool)
+        )
+        active = ~fin
+        eos_ok = active & (stack_heights == 1) & (step >= self.min_len)
+        legal_full = torch.cat([legal_toks & active.unsqueeze(1), (fin | eos_ok).unsqueeze(1)], dim=1)
+        mask = torch.where(legal_full, torch.zeros_like(mask), mask)
+        broken = ~legal_full.any(dim=1)
         if broken.any():
-            mask[broken, : self.vocab.feature_count] = 0.0
+            fix_eos = broken & (stack_heights == 1)
+            fix_feat = broken & (stack_heights != 1)
+            if fix_eos.any():
+                mask[fix_eos, self.eos_token_id] = 0.0
+            if fix_feat.any():
+                mask[fix_feat, : self.vocab.feature_count] = 0.0
         return mask
 
     def update_heights(self, stack_heights: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
         if self.deltas.device != stack_heights.device:
             self.deltas = self.deltas.to(stack_heights.device)
-        return stack_heights + self.deltas[actions]
+        if not self.allow_eos:
+            return stack_heights + self.deltas[actions]
+        safe_act = actions.clamp(max=self.vocab.size - 1)
+        d = torch.where(actions < self.vocab.size, self.deltas[safe_act], torch.zeros_like(stack_heights))
+        return stack_heights + d
 
 
 class RPNStackVM:
@@ -132,8 +170,11 @@ class RPNStackVM:
     ) -> torch.Tensor | None:
         stack: list[torch.Tensor] = []
         mask_dev = tradable_mask.to(feat_tensor.device) if (tradable_mask is not None and tradable_mask.device != feat_tensor.device) else tradable_mask
+        clean = strip_eos(tokens, self.vocab)
+        if not clean:
+            return None
         try:
-            for tok in tokens:
+            for tok in clean:
                 tid = int(tok)
                 if tid < self.feat_offset:
                     if tid < 0 or tid >= feat_tensor.shape[1]:
@@ -163,30 +204,32 @@ class RPNStackVM:
 
 def tokens_to_rpn_str(tokens: list[int], vocab: FormulaVocab) -> str:
     names = vocab.token_names
-    return " ".join(names[t] for t in tokens if 0 <= t < len(names))
+    return " ".join(names[t] for t in strip_eos(tokens, vocab) if 0 <= t < len(names))
 
 
 def decode_rpn(tokens: list[int], vocab: FormulaVocab) -> str:
     """Convert RPN integer tokens into readable nested expression e.g. SUB(CS_RANK(A), VOL_20)."""
+    clean = strip_eos(tokens, vocab)
     stack: list[str] = []
-    for t in tokens:
+    for t in clean:
         tid = int(t)
         if tid < vocab.feature_count:
             stack.append(vocab.feature_names[tid])
         else:
             spec = vocab.operators[tid - vocab.operator_offset]
             if len(stack) < spec.arity:
-                return f"INVALID({tokens_to_rpn_str(tokens, vocab)})"
+                return f"INVALID({tokens_to_rpn_str(clean, vocab)})"
             args = [stack.pop() for _ in range(spec.arity)]
             args.reverse()
             stack.append(f"{spec.name}({', '.join(args)})")
-    return stack[0] if len(stack) == 1 else f"INVALID({tokens_to_rpn_str(tokens, vocab)})"
+    return stack[0] if len(stack) == 1 else f"INVALID({tokens_to_rpn_str(clean, vocab)})"
 
 
 def explain_formula_cn(tokens: list[int], vocab: FormulaVocab) -> str:
     """Translate an RPN formula into beginner-friendly plain Chinese."""
+    clean = strip_eos(tokens, vocab)
     stack: list[str] = []
-    for t in tokens:
+    for t in clean:
         tid = int(t)
         if tid < vocab.feature_count:
             fname = vocab.feature_names[tid]

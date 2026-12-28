@@ -34,7 +34,7 @@ OPERATORS_4A = (
     OperatorSpec("ADD", 2, lambda a, b: a + b, cn_template="({} + {})"),
     OperatorSpec("SUB", 2, lambda a, b: a - b, cn_template="({} - {})"),
     OperatorSpec("MUL", 2, lambda a, b: a * b, cn_template="({} × {})"),
-    OperatorSpec("DIV", 2, lambda a, b: a / (b.abs() + 0.5) * b.sign(), cn_template="({} ÷ {})"),
+    OperatorSpec("DIV", 2, lambda a, b: a / (torch.abs(b) + 1.0), cn_template="({} ÷ (|{}|+1))"),
     OperatorSpec("NEG", 1, lambda a: -a, cn_template="反向({})"),
     OperatorSpec("ABS", 1, lambda a: a.abs(), cn_template="绝对值({})"),
     OperatorSpec("TS_DELAY_5", 1, lambda a: ts_delay(a, 5), cn_template="5日前的({})"),
@@ -70,11 +70,16 @@ def compute_features_4a(
     vol_spike = vol5 / (vol60 + 1e-4) - 1.0
     dd_20 = rolling_drawdown(close, 20)
 
+    m_f = tradable_mask.to(vol60.dtype)
+    v_mean = (vol60 * m_f).sum(dim=0, keepdim=True) / m_f.sum(dim=0, keepdim=True).clamp(min=1.0)
+    dur_proxy = torch.clamp(vol60 / (v_mean + 1e-6), 0.1, 4.0)
+
     eq_first = eq[:1, :1]
     eq_ret_20 = eq / torch.clamp(torch.where(torch.arange(eq.shape[1], device=eq.device) >= 20, ts_delay(eq, 20), eq_first), min=eps) - 1.0
-    seesaw = (-eq_ret_20).expand(n, -1)
-    dur_spread = (ret_20[long_idx : long_idx + 1] - ret_20[cash_idx : cash_idx + 1]).expand(n, -1)
+    seesaw = (-eq_ret_20).expand(n, -1) * dur_proxy
+    dur_spread = (ret_20[long_idx : long_idx + 1] - ret_20[cash_idx : cash_idx + 1]).expand(n, -1) * dur_proxy
 
     feats = [ret_120, ret_20, ret_60, ma_dev_60, vol_spike, dd_20, seesaw, dur_spread]
-    normed = [torch.where(tradable_mask, rolling_mad_norm(f, window=120, clamp_val=4.0), torch.zeros_like(f)) for f in feats]
-    return torch.stack(normed, dim=1)
+    normed = [cs_zscore(f, tradable_mask=tradable_mask, clamp_val=3.5) for f in feats]
+    out = torch.stack(normed, dim=1)
+    return torch.nan_to_num(out, nan=0.0, posinf=3.5, neginf=-3.5) * tradable_mask.unsqueeze(1).to(out.dtype)

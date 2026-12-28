@@ -34,7 +34,7 @@ OPERATORS_4C = (
     OperatorSpec("ADD", 2, lambda a, b: a + b, cn_template="({} + {})"),
     OperatorSpec("SUB", 2, lambda a, b: a - b, cn_template="({} - {})"),
     OperatorSpec("MUL", 2, lambda a, b: a * b, cn_template="({} × {})"),
-    OperatorSpec("DIV", 2, lambda a, b: a / (b.abs() + 0.5) * b.sign(), cn_template="({} ÷ {})"),
+    OperatorSpec("DIV", 2, lambda a, b: a / (torch.abs(b) + 1.0), cn_template="({} ÷ (|{}|+1))"),
     OperatorSpec("NEG", 1, lambda a: -a, cn_template="反向({})"),
     OperatorSpec("ABS", 1, lambda a: a.abs(), cn_template="绝对值({})"),
     OperatorSpec("TS_DELAY_5", 1, lambda a: ts_delay(a, 5), cn_template="5日前的({})"),
@@ -65,5 +65,6 @@ def compute_features_4c(raw_dict: dict[str, torch.Tensor], tradable_mask: torch.
     dd_120 = rolling_drawdown(nav, 120)
 
     feats = [ret_20, ret_60, ret_120, ma_dev_60, ma_dev_250, nav_rank_250, vol_60, dd_120]
-    normed = [torch.where(tradable_mask, rolling_mad_norm(f, window=120, clamp_val=4.0), torch.zeros_like(f)) for f in feats]
-    return torch.stack(normed, dim=1)
+    normed = [cs_zscore(f, tradable_mask=tradable_mask, clamp_val=3.5) for f in feats]
+    out = torch.stack(normed, dim=1)
+    return torch.nan_to_num(out, nan=0.0, posinf=3.5, neginf=-3.5) * tradable_mask.unsqueeze(1).to(out.dtype)

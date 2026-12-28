@@ -52,7 +52,7 @@ OPERATORS = (
     OperatorSpec("ADD", 2, lambda x, y: x + y, cn_template="({0} + {1})"),
     OperatorSpec("SUB", 2, lambda x, y: x - y, cn_template="({0} - {1})"),
     OperatorSpec("MUL", 2, lambda x, y: x * y, cn_template="({0} × {1})"),
-    OperatorSpec("DIV", 2, lambda x, y: x / torch.where(y >= 0, torch.clamp(y, min=1e-4), torch.clamp(y, max=-1e-4)), cn_template="({0} ÷ {1})"),
+    OperatorSpec("DIV", 2, lambda x, y: x / (torch.abs(y) + 1.0), cn_template="({0} ÷ (|{1}|+1))"),
     OperatorSpec("NEG", 1, lambda x: -x, cn_template="反向[{0}]"),
     OperatorSpec("ABS", 1, torch.abs, cn_template="绝对值[{0}]"),
     OperatorSpec("GATE", 3, lambda c, x, y: torch.where(c > 0, x, y), cn_template="若({0}>0)取({1})否则取({2})"),
@@ -144,20 +144,14 @@ def compute_features_1b(
     sharpe_20 = ret_20 / (vol_20 + 1e-4)
     dd_20 = rolling_drawdown(c, 20)
 
-    feats = torch.stack([
-        rolling_mad_norm(excess_10, window=120),
-        rolling_mad_norm(excess_20, window=120),
-        rolling_mad_norm(excess_60, window=120),
-        rolling_mad_norm(rel_accel, window=120),
-        rolling_mad_norm(trend_score_20, window=120),
-        rolling_mad_norm(trend_score_60, window=120),
-        amt_share_z,
-        rolling_mad_norm(amt_ratio, window=120),
-        rolling_mad_norm(ma_dev_20, window=120),
-        rolling_mad_norm(vol_20, window=120),
-        rolling_mad_norm(dd_20, window=120),
-        rolling_mad_norm(sharpe_20, window=120),
-    ], dim=1)
-
-    feats = torch.nan_to_num(feats, nan=0.0, posinf=5.0, neginf=-5.0)
-    return feats * tradable_mask.unsqueeze(1).to(feats.dtype)
+    raw_feats = [
+        excess_10, excess_20, excess_60, rel_accel,
+        trend_score_20, trend_score_60, amt_share_z, amt_ratio,
+        ma_dev_20, vol_20, dd_20, sharpe_20,
+    ]
+    feats = torch.stack(
+        [cs_zscore(f, tradable_mask=cs_mask, clamp_val=3.5) for f in raw_feats],
+        dim=1,
+    )
+    feats = torch.nan_to_num(feats, nan=0.0, posinf=3.5, neginf=-3.5)
+    return feats * cs_mask.unsqueeze(1).to(feats.dtype)

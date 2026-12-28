@@ -98,7 +98,34 @@ def simulate_us_rotation(
     record_trades: bool = False,
     label: str = "AlphaGPT专家团",
     fee_override: float | None = None,
+    phase_offset: int = 0,
 ) -> dict[str, Any]:
+    if rebalance_freq == "staggered_biweekly":
+        s0 = simulate_us_rotation(
+            score_mat, panel, start_idx, end_idx, top_k=top_k, buffer_rank=buffer_rank,
+            rebalance_freq="biweekly", weighting=weighting, record_trades=record_trades,
+            label=label, fee_override=fee_override, phase_offset=0,
+        )
+        s1 = simulate_us_rotation(
+            score_mat, panel, start_idx, end_idx, top_k=top_k, buffer_rank=buffer_rank,
+            rebalance_freq="biweekly", weighting=weighting, record_trades=record_trades,
+            label=label, fee_override=fee_override, phase_offset=1,
+        )
+        r0 = s0["nav"].pct_change().fillna(0.0).values
+        r1 = s1["nav"].pct_change().fillna(0.0).values
+        nav_comb = np.cumprod(1.0 + 0.5 * (r0 + r1))
+        nav_comb[0] = 1.0
+        nav_s = pd.Series(nav_comb, index=s0["nav"].index)
+        to_s = 0.5 * (s0["turnovers"] + s1["turnovers"])
+        dom = 0.5 * (s0["dominance_ratio"] + s1["dominance_ratio"])
+        trades = sorted(
+            [{**tr, "reason": f"{tr.get('reason', '')}[批A]"} for tr in s0["trades"]]
+            + [{**tr, "reason": f"{tr.get('reason', '')}[批B]"} for tr in s1["trades"]],
+            key=lambda x: (x["exec_date"], x["code"]),
+        ) if record_trades else []
+        m = compute_metrics(nav_s, label=label, turnovers=to_s, dominance_ratio=dom, total_trades=len(trades), rf_annual=0.03)
+        return {"nav": nav_s, "turnovers": to_s, "metrics": m, "trades": trades, "dominance_ratio": dom}
+
     cache = _prepare_us_cache(panel)
     cfg = panel["cfg"]
     rules = cfg["rules"]
@@ -133,21 +160,21 @@ def simulate_us_rotation(
         cur_w = wa / tot_after if tot_after > 1e-9 else cur_w
 
         # Step B: REBALANCE AT open[t] using sig_t = t - 1 close
-        dt_w = pd.Timestamp(dates[t]).isocalendar()[1] + pd.Timestamp(dates[t]).year * 100
+        iso = pd.Timestamp(dates[t]).isocalendar()
+        dt_w = int(iso[0]) * 100 + int(iso[1])
+        is_new_week = (dt_w != last_wk)
+        if is_new_week:
+            last_wk = dt_w
+            wk_cnt += 1
         if rebalance_freq == "daily" or k == 1:
             do_rebal = True
         elif rebalance_freq == "biweekly":
-            if dt_w != last_wk:
-                wk_cnt += 1
-                do_rebal = (wk_cnt % 2 == 1)
-            else:
-                do_rebal = False
+            do_rebal = is_new_week and ((wk_cnt + phase_offset) % 2 == 1)
         else:
-            do_rebal = (dt_w != last_wk)
+            do_rebal = is_new_week
         day_fee, day_to = 0.0, 0.0
 
         if do_rebal:
-            last_wk = dt_w
             held_set = {int(i) for i in np.where(cur_w > 0.05)[0]}
             new_w, _, _ = compute_target_weights_5a(
                 score_mat[:, sig_t], panel, sig_t, held_set=held_set,

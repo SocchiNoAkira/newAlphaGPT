@@ -1,17 +1,21 @@
-"""Standardized TrackSignal exporter for Track 3 (ashare_stocks)."""
+"""Standardized TrackSignal exporter for Track 3 (ashare_stocks) — V2 3-contestant ready."""
 from __future__ import annotations
 
 import json
 from datetime import datetime
-from pathlib import Path
 
 from core_platform.contracts import CandidateScore, MarketRules, TrackSignal
+from core_platform.core_utils.v2_engine import (
+    ContestantBModel,
+    blend_contestant_scores,
+    compute_prior_score_3,
+)
 from core_platform.core_utils.vm_core import RPNStackVM
 from core_platform.paper_broker import PaperBroker
 from core_platform.paths import MODELS_DIR
 from tracks.ashare_stocks.backtest import compute_target_weights_3
 from tracks.ashare_stocks.data_fetcher import load_aligned_panel
-from tracks.ashare_stocks.factors_ops import VOCAB_3, compute_features_3
+from tracks.ashare_stocks.factors_ops import FEATURE_NAMES_3, VOCAB_3, compute_features_3
 from tracks.ashare_stocks.train import _build_raw_tensors, _combine_scores
 
 
@@ -23,8 +27,30 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
     run_meta = deployed["run_meta"]
     raw_dict, mask_t = _build_raw_tensors(panel)
     feat_t = compute_features_3(raw_dict, mask_t)
+    mask_np = panel["tradable_mask"]
     vm = RPNStackVM(VOCAB_3)
-    ens_mat = _combine_scores([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().numpy() for f in formulas], panel["tradable_mask"])
+
+    v2_mod = deployed.get("v2_model")
+    referee_info = None
+    if v2_mod:
+        feat_np = feat_t.detach().cpu().numpy()
+        mats_a = [vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().cpu().numpy() for f in v2_mod["contestant_a_formulas"]]
+        score_a = _combine_scores(mats_a, mask_np) if mats_a else compute_prior_score_3(feat_np, mask_np, FEATURE_NAMES_3)
+        model_b = ContestantBModel.from_dict(v2_mod["contestant_b"])
+        score_b = model_b.predict_rank_matrix(feat_np, mask_np)
+        score_c = compute_prior_score_3(feat_np, mask_np, FEATURE_NAMES_3)
+        referee_info = v2_mod["referee"]
+        ens_mat = blend_contestant_scores(
+            {"A": score_a, "B": score_b, "C": score_c},
+            referee_info["weights"],
+            mask_np,
+        )
+        win_freq = str(v2_mod.get("winning_freq", run_meta.get("winning_rebalance_freq", "staggered_biweekly")))
+        use_reg = bool(v2_mod.get("winning_use_regime", run_meta.get("winning_use_regime", False)))
+    else:
+        ens_mat = _combine_scores([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().numpy() for f in formulas], mask_np)
+        win_freq = str(run_meta.get("winning_rebalance_freq", "weekly"))
+        use_reg = bool(run_meta.get("winning_use_regime", False))
 
     t = len(panel["dates"]) - 1
     codes, names, inds = panel["codes"], panel["names"], panel["industries"]
@@ -33,8 +59,8 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
     buffer_rank = int(rules.get("buffer_rank", 14))
     max_ind = int(rules["max_per_industry"])
     init_cap = float(rules["initial_capital"])
-    use_reg = bool(run_meta.get("winning_use_regime", False))
 
+    acct = None
     if held_codes is None:
         acct = PaperBroker().load_or_create(cfg["track_id"], cfg["track_name"])
         held_codes = {c for c, p in acct.positions.items() if p.shares > 0}
@@ -76,14 +102,27 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
         ))
         target_weights[cfg["harbor_cash_code"]] = round(max(0.0, 1.0 - sum(target_weights.values())), 4)
 
-    # NEVER slice off cash harbor, target_weights, or held positions!
     keep_codes = set(target_weights.keys()) | held_codes | ({cfg["harbor_cash_code"]} if target_gross < 0.99 else set())
     display_cands = [c for c in candidates if c.rank <= 20 or c.code in keep_codes]
 
+    max_drift = 1.0
+    if acct is not None and acct.positions and acct.total_equity > 0:
+        all_c = set(acct.positions.keys()) | set(target_weights.keys())
+        max_drift = max(
+            abs((acct.positions[c].market_value / acct.total_equity if c in acct.positions else 0.0) - target_weights.get(c, 0.0))
+            for c in all_c
+        )
+    regime = "DEFENSIVE" if target_gross < 0.99 else "RISK_ON"
+    rebal_needed = bool(max_drift >= 0.05 or regime == "DEFENSIVE")
+
     wt_desc = "、".join(f"{names.get(k, k)} {v:.0%}" for k, v in target_weights.items())
+    ref_tag = ""
+    if referee_info:
+        rw = referee_info["weights"]
+        ref_tag = f" [V2裁判权重 A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}]"
     return TrackSignal(
         track_id=cfg["track_id"], track_name=cfg["track_name"], signal_date=panel["dates"][t],
-        execute_timing=f"next_open ({run_meta.get('winning_rebalance_freq', 'weekly')}调仓)",
+        execute_timing=f"next_open ({win_freq}调仓)",
         market_rules=MarketRules(
             t_plus=1, lot_size=100, buy_fee_rate=float(rules["buy_fee_rate"]),
             sell_fee_rate=float(rules["sell_fee_rate"]), slippage_rate=float(rules["slippage_rate"]),
@@ -92,13 +131,17 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
         target_weights=target_weights, candidate_scores=display_cands,
         ensemble_formulas=[f["readable_expr"] for f in formulas],
         ensemble_explanations=[f["chinese_explanation"] for f in formulas],
-        summary_text=f"建议周度持股（总股票仓位 {target_gross:.0%}）：{wt_desc}。",
-        regime_status="DEFENSIVE" if target_gross < 0.99 else "RISK_ON",
+        summary_text=f"建议持股（总股票仓位 {target_gross:.0%}，{win_freq}）：{wt_desc}。{ref_tag}",
+        regime_status=regime,
         snapshot_id=cfg["snapshot_id"], snapshot_sha256=panel["manifest"]["combined_sha256"],
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         metadata={
             "currency": "CNY", "initial_capital": init_cap,
-            "winning_freq": run_meta.get("winning_rebalance_freq", "weekly"),
+            "winning_freq": win_freq,
+            "winning_min_hold_days": 0,
+            "rebal_needed": rebal_needed,
+            "max_weight_drift": round(float(max_drift), 4),
+            "v2_referee": referee_info,
             "deployment_status": (deployed.get("deployment_gate") or {}).get("status", ""),
             "deployment_label": (deployed.get("deployment_gate") or {}).get("label", ""),
         },

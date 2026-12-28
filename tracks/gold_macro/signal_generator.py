@@ -1,19 +1,20 @@
-"""Standardized TrackSignal exporter for Track 2 (gold_macro)."""
+"""Standardized TrackSignal exporter for Track 2 (gold_macro) — V2 1D 3-contestant ready."""
 from __future__ import annotations
 
 import json
 from datetime import datetime
-from pathlib import Path
-
-import numpy as np
-import torch
 
 from core_platform.contracts import CandidateScore, MarketRules, TrackSignal
+from core_platform.core_utils.v2_engine import (
+    ContestantB1DModel,
+    blend_contestant_scores_1d,
+    compute_prior_score_2,
+)
 from core_platform.core_utils.vm_core import RPNStackVM
 from core_platform.paths import MODELS_DIR
 from tracks.gold_macro.backtest import _prepare_gold_cache, score_to_target_weights
 from tracks.gold_macro.data_fetcher import load_aligned_panel
-from tracks.gold_macro.factors_ops import VOCAB_2, compute_features_2
+from tracks.gold_macro.factors_ops import FEATURE_NAMES_2, VOCAB_2, compute_features_2
 from tracks.gold_macro.train import _build_raw_tensors, _combine_scores_1d
 
 
@@ -27,13 +28,29 @@ def generate_signal(offline_only: bool = True) -> TrackSignal:
     raw_dict, mask_t = _build_raw_tensors(panel)
     feat_t = compute_features_2(raw_dict, mask_t)
     vm = RPNStackVM(VOCAB_2)
-    ens_1d = _combine_scores_1d([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t)[0].detach().numpy() for f in formulas])
+
+    v2_mod = deployed.get("v2_model")
+    referee_info = None
+    if v2_mod:
+        feat_np = feat_t.detach().cpu().numpy()
+        arrs_a = [vm.execute(f["tokens"], feat_t, tradable_mask=mask_t)[0].detach().cpu().numpy() for f in v2_mod["contestant_a_formulas"]]
+        score_a = _combine_scores_1d(arrs_a) if arrs_a else compute_prior_score_2(feat_np, FEATURE_NAMES_2)
+        model_b = ContestantB1DModel.from_dict(v2_mod["contestant_b"])
+        score_b = model_b.predict_1d(feat_np)
+        score_c = compute_prior_score_2(feat_np, FEATURE_NAMES_2)
+        referee_info = v2_mod["referee"]
+        ens_1d = blend_contestant_scores_1d({"A": score_a, "B": score_b, "C": score_c}, referee_info["weights"])
+        win_mh = int(v2_mod.get("winning_min_hold_days", run_meta.get("winning_min_hold_days", 5)))
+    else:
+        ens_1d = _combine_scores_1d([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t)[0].detach().numpy() for f in formulas])
+        win_mh = int(run_meta.get("winning_min_hold_days", 5))
+
     cache = _prepare_gold_cache(panel)
     rules = cfg["rules"]
     w_arr = score_to_target_weights(
         ens_1d, cache["vol20"], cache["us_gc_ret"],
         target_vol=float(rules["target_vol"]), jump_cap=float(rules["overnight_jump_cap"]),
-        min_hold_days=int(run_meta.get("winning_min_hold_days", 5)),
+        min_hold_days=win_mh,
         gc=panel["gold_hfq_close"], ma60=cache["ma60"],
     )
 
@@ -61,7 +78,11 @@ def generate_signal(offline_only: bool = True) -> TrackSignal:
         ),
     ]
     regime = "RISK_ON" if gw >= 0.6 else ("BALANCED" if gw >= 0.25 else "DEFENSIVE")
-    summary = f"建议黄金仓位 {gw:.0%}（{cfg['primary_code']}）、现金避险 {cw:.0%}（{cfg['harbor_cash_code']}）。"
+    ref_tag = ""
+    if referee_info:
+        rw = referee_info["weights"]
+        ref_tag = f" [V2裁判权重 A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}]"
+    summary = f"建议黄金仓位 {gw:.0%}（{cfg['primary_code']}）、现金避险 {cw:.0%}（{cfg['harbor_cash_code']}）。{ref_tag}"
     return TrackSignal(
         track_id=cfg["track_id"], track_name=cfg["track_name"], signal_date=panel["dates"][t],
         execute_timing="next_open (09:15隔夜美盘复核)",
@@ -80,6 +101,7 @@ def generate_signal(offline_only: bool = True) -> TrackSignal:
             "currency": "CNY", "initial_capital": float(rules["initial_capital"]),
             "channel_comparison": deployed.get("channel_comparison", []),
             "channel_note": "优先用场内黄金ETF(万三费率)；若买银行积存金(约0.5%点差)，仅建议参考周/月级大信号。",
+            "v2_referee": referee_info,
             "deployment_status": (deployed.get("deployment_gate") or {}).get("status", ""),
             "deployment_label": (deployed.get("deployment_gate") or {}).get("label", ""),
         },

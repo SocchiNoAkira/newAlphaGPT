@@ -105,12 +105,12 @@ def fast_yearly_score(
     if ann_vol < 0.02:
         return -2.5
     excess = rets - rf_annual / 252.0
-    down = excess[excess < 0]
+    down = np.minimum(excess, 0.0)
     down_std = float(np.sqrt(np.mean(down * down))) if len(down) else 1e-6
-    sortino = float(excess.mean() / (down_std + 1e-6) * np.sqrt(252.0))
+    sortino = float(np.clip(excess.mean() / (down_std + 1e-6) * np.sqrt(252.0), -4.0, 5.0))
     peak = np.maximum.accumulate(nav_arr)
     max_dd = float(abs(np.min(nav_arr / np.maximum(peak, 1e-9) - 1.0)))
-    calmar = float(ann_ret / max(max_dd, 1e-4))
+    calmar = float(np.clip(ann_ret / max(max_dd, 0.01), -4.0, 4.0))
 
     # Yearly bucket anti-overfitting (mean - worst year penalty)
     uniq_yrs = np.unique(years_arr)

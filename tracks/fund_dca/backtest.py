@@ -136,7 +136,8 @@ def simulate_fund_rotation(
         for ready_t, amt_w, dst_i in pending_cash_queue:
             if t >= ready_t:
                 if not can_buy[dst_i, sig_t]:
-                    # Keep cash waiting until fund reopens (never fake-buy suspended fund!)
+                    # Keep cash waiting in queue until fund reopens (never silently drop pending cash!)
+                    still_pending.append((t + 1, amt_w, dst_i))
                     continue
                 fill_w = min(amt_w, lim_cap) if buy_limited[dst_i, sig_t] else amt_w
                 rem_w = amt_w - fill_w
@@ -165,6 +166,8 @@ def simulate_fund_rotation(
         if new_month:
             last_rebal_month = ym
             rebal_pending = True
+            # Drop stale pending entries for funds that stayed closed across a full month so cash can re-route
+            pending_cash_queue = [item for item in pending_cash_queue if can_buy[item[2], sig_t]]
 
         if rebal_pending or (k == 1 and cur_w.sum() < 0.01):
             held_set = {int(i) for i in np.where(cur_w > 0.01)[0]}
@@ -237,8 +240,11 @@ def simulate_fund_rotation(
                     new_targets = [di for di in desired if cur_w[di] < 0.01 and can_buy[di, sig_t]]
                     if alloc_cash > 0.02 and new_targets:
                         lag = settle_lag if freed > 0.02 else 0
-                        for nt in new_targets:
-                            pending_cash_queue.append((t + lag, alloc_cash / len(new_targets), nt))
+                        share_map = {int(di): float(tgt_shares[idx_d]) for idx_d, di in enumerate(desired)}
+                        nt_raw = np.array([share_map.get(int(nt), 1.0) for nt in new_targets], dtype=np.float64)
+                        nt_w = nt_raw / max(float(nt_raw.sum()), 1e-9)
+                        for nt, nw in zip(new_targets, nt_w):
+                            pending_cash_queue.append((t + lag, alloc_cash * float(nw), nt))
                     rebal_pending = blocked_by_lock
 
         tos[k] = day_to

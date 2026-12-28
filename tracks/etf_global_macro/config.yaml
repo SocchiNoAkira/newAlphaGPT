@@ -36,7 +36,6 @@ risky_codes:
   - "513100.SH"
   - "513500.SH"
   - "518880.SH"
-  - "511260.SH"
 
 harbor_bond_code: "511260.SH"
 harbor_cash_code: "511880.SH"

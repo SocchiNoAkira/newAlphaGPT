@@ -222,6 +222,7 @@ def simulate_ashare_portfolio(
     record_trades: bool = False,
     label: str = "AlphaGPT专家团",
     fee_override: float | None = None,
+    phase_offset: int = 0,
 ) -> dict[str, Any]:
     cache = _prepare_ashare_cache(panel)
     cfg = panel["cfg"]
@@ -250,6 +251,10 @@ def simulate_ashare_portfolio(
     tos = np.zeros(n_days, dtype=np.float64)
     trades: list[dict[str, Any]] = []
     cur_w = np.zeros(n, dtype=np.float64)
+    w_tr0 = np.zeros(n, dtype=np.float64)
+    w_tr1 = np.zeros(n, dtype=np.float64)
+    held_tr0: set[int] = set()
+    held_tr1: set[int] = set()
     hold_cnt = np.zeros(n, dtype=np.float64)
     last_week = -1
     last_ym = ""
@@ -267,36 +272,78 @@ def simulate_ashare_portfolio(
         tot_after = float(w_after.sum()) + c_after
         if tot_after > 1e-9:
             cur_w = w_after / tot_after
+        if rebalance_freq == "staggered_biweekly":
+            for wt_arr in (w_tr0, w_tr1):
+                cw = max(0.0, 1.0 - float(wt_arr.sum()))
+                wa = wt_arr * (1.0 + ret_oo[:, t])
+                ca = cw * (1.0 + cash_ret[t])
+                ta = float(wa.sum()) + ca
+                if ta > 1e-9:
+                    wt_arr[:] = wa / ta
 
         # Step B: REBALANCE AT open[t] using sig_t = t - 1 close
-        dt_w = pd.Timestamp(dates[t]).isocalendar()[1] + pd.Timestamp(dates[t]).year * 100
+        iso = pd.Timestamp(dates[t]).isocalendar()
+        dt_w = int(iso[0]) * 100 + int(iso[1])
         ym = dates[t][:7]
+        is_new_week = (dt_w != last_week)
+        is_new_month = (ym != last_ym)
+        if is_new_week:
+            last_week = dt_w
+            wk_cnt += 1
+        if is_new_month:
+            last_ym = ym
+
         if k == 1:
             do_rebal = True
         elif rebalance_freq == "monthly":
-            do_rebal = (ym != last_ym)
+            do_rebal = is_new_month
         elif rebalance_freq == "biweekly":
-            if dt_w != last_week:
-                wk_cnt += 1
-                do_rebal = (wk_cnt % 2 == 1)
-            else:
-                do_rebal = False
+            do_rebal = is_new_week and ((wk_cnt + phase_offset) % 2 == 1)
+        elif rebalance_freq == "staggered_biweekly":
+            do_rebal = is_new_week
         else:
-            do_rebal = (dt_w != last_week)
+            do_rebal = is_new_week
         new_w = cur_w.copy()
         day_fee = 0.0
         day_to = 0.0
 
         if do_rebal:
-            last_week = dt_w
-            last_ym = ym
             eq_now = nav[k - 1] * init_cap
-            held_set = {int(i) for i in np.where(cur_w > 0.01)[0]}
-            desired_w, _, _, _ = compute_target_weights_3(
-                score_mat[:, sig_t], panel, sig_t, held_set=held_set,
-                top_k=top_k, buffer_rank=buffer_rank, max_per_industry=max_per_industry,
-                use_regime=use_regime, eq_now=eq_now, exec_prices=ro[:, t],
-            )
+            if rebalance_freq == "staggered_biweekly":
+                if k == 1:
+                    d0, c0, _, _ = compute_target_weights_3(
+                        score_mat[:, sig_t], panel, sig_t, held_set=set(),
+                        top_k=top_k, buffer_rank=buffer_rank, max_per_industry=max_per_industry,
+                        use_regime=use_regime, eq_now=eq_now, exec_prices=ro[:, t],
+                    )
+                    w_tr0[:] = d0
+                    w_tr1[:] = d0
+                    held_tr0 = set(int(i) for i in c0)
+                    held_tr1 = set(int(i) for i in c0)
+                elif (wk_cnt + phase_offset) % 2 == 1:
+                    d0, c0, _, _ = compute_target_weights_3(
+                        score_mat[:, sig_t], panel, sig_t, held_set=held_tr0,
+                        top_k=top_k, buffer_rank=buffer_rank, max_per_industry=max_per_industry,
+                        use_regime=use_regime, eq_now=eq_now, exec_prices=ro[:, t],
+                    )
+                    w_tr0[:] = d0
+                    held_tr0 = set(int(i) for i in c0)
+                else:
+                    d1, c1, _, _ = compute_target_weights_3(
+                        score_mat[:, sig_t], panel, sig_t, held_set=held_tr1,
+                        top_k=top_k, buffer_rank=buffer_rank, max_per_industry=max_per_industry,
+                        use_regime=use_regime, eq_now=eq_now, exec_prices=ro[:, t],
+                    )
+                    w_tr1[:] = d1
+                    held_tr1 = set(int(i) for i in c1)
+                desired_w = 0.5 * (w_tr0 + w_tr1)
+            else:
+                held_set = {int(i) for i in np.where(cur_w > 0.01)[0]}
+                desired_w, _, _, _ = compute_target_weights_3(
+                    score_mat[:, sig_t], panel, sig_t, held_set=held_set,
+                    top_k=top_k, buffer_rank=buffer_rank, max_per_industry=max_per_industry,
+                    use_regime=use_regime, eq_now=eq_now, exec_prices=ro[:, t],
+                )
 
             # Pass 1: SELLS first to free cash before evaluating BUYS (fixes 196 dropped buy orders!)
             for i in range(n):
@@ -338,7 +385,13 @@ def simulate_ashare_portfolio(
     return {"nav": nav_s, "turnovers": to_s, "metrics": m, "trades": trades, "dominance_ratio": dom}
 
 
-def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int) -> dict[str, Any]:
+def compute_baselines(
+    panel: dict[str, Any],
+    start_idx: int,
+    end_idx: int,
+    rebalance_freq: str = "weekly",
+    use_regime: bool = False,
+) -> dict[str, Any]:
     cache = _prepare_ashare_cache(panel)
     dates = panel["dates"][start_idx : end_idx + 1]
     n_days = end_idx - start_idx + 1
@@ -355,6 +408,6 @@ def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int) -> di
     return {
         "csi300": {"nav": bm_s, "metrics": compute_metrics(bm_s, "沪深300ETF(510300)")},
         "ew": {"nav": ew_s, "metrics": compute_metrics(ew_s, "36蓝筹等权持有")},
-        "rev_lv": simulate_ashare_portfolio(cache["rev_lowvol"], panel, start_idx, end_idx, label="反转+低波手工Top8"),
-        "value": simulate_ashare_portfolio(cache["val_score"], panel, start_idx, end_idx, label="低估值EP+BP手工Top8"),
+        "rev_lv": simulate_ashare_portfolio(cache["rev_lowvol"], panel, start_idx, end_idx, use_regime=use_regime, rebalance_freq=rebalance_freq, label="反转+低波手工Top8(同壳)"),
+        "value": simulate_ashare_portfolio(cache["val_score"], panel, start_idx, end_idx, use_regime=use_regime, rebalance_freq=rebalance_freq, label="低估值EP+BP手工Top8(同壳)"),
     }

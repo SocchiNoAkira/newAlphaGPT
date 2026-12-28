@@ -180,6 +180,8 @@ def score_matrix_corr(
         return c if np.isfinite(c) else 0.0
 
     corrs: list[float] = []
+    a_stds: list[float] = []
+    b_stds: list[float] = []
     for t in range(s_i, e_i, max(1, stride)):
         if mask_np is not None:
             m = mask_np[:, t]
@@ -190,12 +192,34 @@ def score_matrix_corr(
         else:
             va = a_arr[:, t]
             vb = b_arr[:, t]
-        if np.std(va) < 1e-8 or np.std(vb) < 1e-8:
+        sa = float(np.std(va))
+        sb = float(np.std(vb))
+        a_stds.append(sa)
+        b_stds.append(sb)
+        if sa < 1e-8 or sb < 1e-8:
             continue
         c = float(np.corrcoef(va, vb)[0, 1])
         if np.isfinite(c):
             corrs.append(c)
+    if (a_stds and float(np.mean(a_stds)) < 1e-4) or (b_stds and float(np.mean(b_stds)) < 1e-4):
+        return 1.0  # Constant-cross-section formula treated as clone!
     return float(np.mean(corrs)) if corrs else 0.0
+
+
+def _mean_cs_std(mat: np.ndarray, mask_np: np.ndarray | None, s_idx: int, e_idx: int, stride: int = 3) -> float:
+    arr = np.nan_to_num(np.asarray(mat, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    if arr.shape[0] <= 1:
+        return float(np.std(arr[0, max(0, int(s_idx)) : min(arr.shape[1], int(e_idx) + 1)]))
+    stds: list[float] = []
+    for t in range(max(0, int(s_idx)), min(arr.shape[1], int(e_idx) + 1), max(1, stride)):
+        if mask_np is not None:
+            m = mask_np[:, t]
+            if m.sum() < 2:
+                continue
+            stds.append(float(np.std(arr[m, t])))
+        else:
+            stds.append(float(np.std(arr[:, t])))
+    return float(np.mean(stds)) if stds else 0.0
 
 
 def select_diverse_ensemble(
@@ -209,18 +233,26 @@ def select_diverse_ensemble(
     max_ret_corr: float = 0.65,
     max_score_corr: float = 0.85,
     min_val_sharpe: float = 0.20,
+    min_size: int = 1,
+    degrade_tol: float = 0.01,
+    min_cs_std: float = 1e-4,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Anti-clone greedy forward-stepwise Walk-Forward ensemble builder.
     Each candidate dict must have: `tokens`, `arch`, `train_score`, `mat`.
-    Never accepts an additional formula if it degrades Walk-Forward score!
+    Never accepts a constant-output formula or a clone, and guards against WF degradation!
     """
     evaluated: list[dict[str, Any]] = []
+    non_const: list[dict[str, Any]] = []
     seen: set[tuple[int, ...]] = set()
     for cand in candidates:
         key = tuple(int(x) for x in cand["tokens"])
         if key in seen:
             continue
         seen.add(key)
+        cs_s = _mean_cs_std(cand["mat"], mask_np, wf_s, wf_e)
+        if cs_s < min_cs_std:
+            continue
+        non_const.append(cand)
         ev = eval_wf_fn(cand["mat"])
         item = dict(cand)
         item.update({
@@ -238,7 +270,11 @@ def select_diverse_ensemble(
     evaluated.sort(key=lambda x: (x["wf_score"], x["mean_sharpe"]), reverse=True)
     passing = [c for c in evaluated if c["mean_sharpe"] >= min_val_sharpe]
     quality_ok = len(passing) > 0
-    pool = passing if passing else evaluated[:1]
+    if min_size > 1:
+        pos_pool = [c for c in evaluated if c["mean_sharpe"] > 0.0]
+        pool = pos_pool if len(pos_pool) >= min_size else (passing if passing else evaluated)
+    else:
+        pool = passing if passing else evaluated[:1]
 
     chosen: list[dict[str, Any]] = [pool[0]]
     cur_eval = dict(pool[0]["wf_eval"])
@@ -266,11 +302,12 @@ def select_diverse_ensemble(
 
         trial_mat = combine_fn([x["mat"] for x in chosen] + [cand["mat"]])
         trial_eval = eval_wf_fn(trial_mat)
-        # Strict anti-degradation guard!
-        if float(trial_eval["wf_score"]) >= best_wf - 0.01:
+        tol = 0.15 if (len(chosen) < min_size and cand["mean_sharpe"] > 0.0) else degrade_tol
+        if float(trial_eval["wf_score"]) >= best_wf - tol:
             chosen.append(cand)
             cur_eval = trial_eval
-            best_wf = float(trial_eval["wf_score"])
+            if float(trial_eval["wf_score"]) > best_wf:
+                best_wf = float(trial_eval["wf_score"])
 
     cur_eval["quality_gate_passed"] = quality_ok
     return chosen, cur_eval
@@ -301,18 +338,18 @@ def evaluate_deployment_gate(
         status = "RESEARCH_ONLY"
         label = "🔬 研究实验(数据受限)"
         reason = "可转债历史下修转股价数据受限，仅作研究实验观察，不建议直接实盘。"
-    elif meets_floor and beats_bl and pos_seeds >= need_seeds:
+    elif meets_floor and beats_bl and pos_seeds >= need_seeds and beat_bl_seeds >= need_seeds:
         status = "DEPLOY_AI"
         label = "✅ 推荐运行 AI"
-        reason = f"滚动验证均值夏普 {ai_sh:.2f}≥{min_wf_sharpe:.2f}，与「{bl_name}」持平或更优（WF {ai_wf_sc:.2f} vs {bl_wf_sc:.2f}），{pos_seeds}/{total_seeds} 种子验证集正夏普。"
+        reason = f"滚动验证均值夏普 {ai_sh:.2f}≥{min_wf_sharpe:.2f}，与「{bl_name}」持平或更优（WF {ai_wf_sc:.2f} vs {bl_wf_sc:.2f}），{pos_seeds}/{total_seeds} 种子正夏普，{beat_bl_seeds}/{total_seeds} 种子跑赢基线。"
     elif meets_floor and pos_seeds >= need_seeds:
         status = "WATCHLIST"
-        label = "⚠️ 观察名单(小幅弱于基线)"
-        reason = f"滚动验证均值夏普 {ai_sh:.2f}（{pos_seeds}/{total_seeds} 种子正夏普），但弱于傻瓜基线「{bl_name}」（夏普 {bl_sh:.2f} / WF {bl_wf_sc:.2f}）。"
+        label = "⚠️ 观察名单(小幅弱于基线或种子稳定性不足)"
+        reason = f"滚动验证均值夏普 {ai_sh:.2f}（{pos_seeds}/{total_seeds} 种子正夏普，仅 {beat_bl_seeds}/{total_seeds} 种子跑赢基线「{bl_name}」夏普 {bl_sh:.2f} / WF {bl_wf_sc:.2f}）。"
     else:
         status = "BASELINE_RECOMMENDED"
         label = "🛡️ 建议改用傻瓜基线"
-        reason = f"滚动验证稳定性不足（均值夏普 {ai_sh:.2f}，{pos_seeds}/{total_seeds} 种子正夏普，基线「{bl_name}」夏普 {bl_sh:.2f}），建议优先使用低成本傻瓜基线。"
+        reason = f"滚动验证稳定性不足（均值夏普 {ai_sh:.2f}，{pos_seeds}/{total_seeds} 种子正夏普，{beat_bl_seeds}/{total_seeds} 种子跑赢基线「{bl_name}」夏普 {bl_sh:.2f}），建议优先使用低成本傻瓜基线。"
 
     return {
         "status": status,

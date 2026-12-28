@@ -1,17 +1,21 @@
-"""Standardized TrackSignal exporter for Track 4B (cb_enhance) with forced-redemption veto."""
+"""Standardized TrackSignal exporter for Track 4B (cb_enhance) — V2 3-contestant ready."""
 from __future__ import annotations
 
 import json
 from datetime import datetime
-from pathlib import Path
 
 from core_platform.contracts import CandidateScore, MarketRules, TrackSignal
+from core_platform.core_utils.v2_engine import (
+    ContestantBModel,
+    blend_contestant_scores,
+    compute_prior_score_4b,
+)
 from core_platform.core_utils.vm_core import RPNStackVM
 from core_platform.paper_broker import PaperBroker
 from core_platform.paths import MODELS_DIR
 from tracks.cb_enhance.backtest import compute_target_weights_4b
 from tracks.cb_enhance.data_fetcher import load_aligned_panel
-from tracks.cb_enhance.factors_ops import VOCAB_4B, compute_features_4b
+from tracks.cb_enhance.factors_ops import FEATURE_NAMES_4B, VOCAB_4B, compute_features_4b
 from tracks.cb_enhance.train import _build_raw_tensors, _combine_scores
 
 
@@ -22,8 +26,22 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
     formulas = deployed["ensemble_formulas"]
     raw_dict, mask_t = _build_raw_tensors(panel)
     feat_t = compute_features_4b(raw_dict, mask_t)
+    mask_np = panel["tradable_mask"]
     vm = RPNStackVM(VOCAB_4B)
-    ens_mat = _combine_scores([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().numpy() for f in formulas], panel["tradable_mask"])
+
+    v2_mod = deployed.get("v2_model")
+    referee_info = None
+    if v2_mod:
+        feat_np = feat_t.detach().cpu().numpy()
+        mats_a = [vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().cpu().numpy() for f in v2_mod["contestant_a_formulas"]]
+        score_a = _combine_scores(mats_a, mask_np) if mats_a else compute_prior_score_4b(feat_np, mask_np, FEATURE_NAMES_4B)
+        model_b = ContestantBModel.from_dict(v2_mod["contestant_b"])
+        score_b = model_b.predict_rank_matrix(feat_np, mask_np)
+        score_c = compute_prior_score_4b(feat_np, mask_np, FEATURE_NAMES_4B)
+        referee_info = v2_mod["referee"]
+        ens_mat = blend_contestant_scores({"A": score_a, "B": score_b, "C": score_c}, referee_info["weights"], mask_np)
+    else:
+        ens_mat = _combine_scores([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().numpy() for f in formulas], mask_np)
 
     t = len(panel["dates"]) - 1
     codes, names, cb_meta = panel["codes"], panel["names"], panel["cb_meta"]
@@ -70,12 +88,15 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
             premium_rate=round(prem, 4), risk_status=status, note=note,
         ))
 
-    # Never slice off target_weights, held positions, or active BLOCKED redemption warnings!
     keep_codes = set(target_weights.keys()) | held_codes
     display_cands = [c for c in candidates if c.rank <= 25 or c.code in keep_codes or (c.risk_status == "BLOCKED" and "强赎" in c.note)]
 
     wt_desc = "、".join(f"{names[k]} {v:.1%}" for k, v in target_weights.items())
     b_txt = f"；强赎/风控拦截：{'、'.join(blocked_names[:6])}" if blocked_names else ""
+    ref_tag = ""
+    if referee_info:
+        rw = referee_info["weights"]
+        ref_tag = f" [V2裁判权重 A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}]"
     return TrackSignal(
         track_id=cfg["track_id"], track_name=cfg["track_name"], signal_date=panel["dates"][t],
         execute_timing="next_open (周频T+0分散轮动)",
@@ -87,13 +108,14 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
         target_weights=target_weights, candidate_scores=display_cands,
         ensemble_formulas=[f["readable_expr"] for f in formulas],
         ensemble_explanations=[f["chinese_explanation"] for f in formulas],
-        summary_text=f"[研究实验·历史下修受限] 建议分散持有 {len(target_weights)} 只可转债：{wt_desc}{b_txt}。",
+        summary_text=f"[研究实验·历史下修受限] 建议分散持有 {len(target_weights)} 只可转债：{wt_desc}{b_txt}。{ref_tag}",
         regime_status="DEFENSIVE" if len(blocked_names) >= 3 else "NORMAL",
         snapshot_id=cfg["snapshot_id"], snapshot_sha256=panel["manifest"]["combined_sha256"],
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         metadata={
             "currency": "CNY", "initial_capital": float(rules["initial_capital"]),
             "research_status": cfg.get("research_status", ""),
+            "v2_referee": referee_info,
             "deployment_status": (deployed.get("deployment_gate") or {}).get("status", ""),
             "deployment_label": (deployed.get("deployment_gate") or {}).get("label", ""),
         },
