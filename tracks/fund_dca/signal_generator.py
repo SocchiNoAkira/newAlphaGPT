@@ -15,7 +15,7 @@ from core_platform.core_utils.v2_engine import (
 from core_platform.core_utils.vm_core import RPNStackVM
 from core_platform.paper_broker import PaperBroker
 from core_platform.paths import MODELS_DIR
-from tracks.fund_dca.backtest import _prepare_fund_cache, compute_target_weights_4c
+from tracks.fund_dca.backtest import _prepare_fund_cache, compute_core_tilt_weights_4c, compute_target_weights_4c
 from tracks.fund_dca.data_fetcher import load_aligned_panel
 from tracks.fund_dca.factors_ops import FEATURE_NAMES_4C, VOCAB_4C, compute_features_4c
 from tracks.fund_dca.train import _build_raw_tensors, _combine_scores
@@ -70,23 +70,39 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
         held_codes = {c for c, p in acct.positions.items() if p.shares > 0}
     held_idxs = {codes.index(c) for c in held_codes if c in codes}
 
-    desired_idxs, order_all = compute_target_weights_4c(
-        ens_mat[:, t], panel, t, held_set=held_idxs, top_k=top_k, buffer_rank=buffer_rank, enforce_can_buy=True,
-    )
-    target_weights: dict[str, float] = {}
-    if desired_idxs:
-        if win_wt == "inv_vol":
-            iv = np.array([1.0 / max(float(cache["vol60"][di, t]), 0.03) for di in desired_idxs], dtype=np.float64)
-            shares_w = iv / max(float(iv.sum()), 1e-9)
-        else:
-            shares_w = np.full(len(desired_idxs), 1.0 / len(desired_idxs), dtype=np.float64)
-        for idx_d, di in enumerate(desired_idxs):
-            c = codes[di]
-            each_w = float(shares_w[idx_d])
-            if buy_limited is not None and bool(buy_limited[di, t]) and c not in held_codes:
+    if win_wt == "core_tilt":
+        tgt_arr, order_all = compute_core_tilt_weights_4c(ens_mat[:, t], panel, t)
+        target_weights = {}
+        buy_ok_idxs = [
+            i for i in order_all
+            if tgt_arr[i] > 0.005 and ((codes[i] in held_codes) or can_buy is None or bool(can_buy[i, t]))
+        ]
+        raw_sum = sum(float(tgt_arr[i]) for i in buy_ok_idxs)
+        for i in buy_ok_idxs:
+            c = codes[i]
+            each_w = float(tgt_arr[i]) / max(raw_sum, 1e-9)
+            if buy_limited is not None and bool(buy_limited[i, t]) and c not in held_codes:
                 target_weights[c] = round(min(each_w, lim_cap), 4)
             else:
                 target_weights[c] = round(each_w, 4)
+    else:
+        desired_idxs, order_all = compute_target_weights_4c(
+            ens_mat[:, t], panel, t, held_set=held_idxs, top_k=top_k, buffer_rank=buffer_rank, enforce_can_buy=True,
+        )
+        target_weights = {}
+        if desired_idxs:
+            if win_wt == "inv_vol":
+                iv = np.array([1.0 / max(float(cache["vol60"][di, t]), 0.03) for di in desired_idxs], dtype=np.float64)
+                shares_w = iv / max(float(iv.sum()), 1e-9)
+            else:
+                shares_w = np.full(len(desired_idxs), 1.0 / len(desired_idxs), dtype=np.float64)
+            for idx_d, di in enumerate(desired_idxs):
+                c = codes[di]
+                each_w = float(shares_w[idx_d])
+                if buy_limited is not None and bool(buy_limited[di, t]) and c not in held_codes:
+                    target_weights[c] = round(min(each_w, lim_cap), 4)
+                else:
+                    target_weights[c] = round(each_w, 4)
 
     candidates, dca_plan = [], []
     for rk, i in enumerate(order_all, 1):

@@ -1053,14 +1053,14 @@ def compute_prior_score_1b(
     mask_np: np.ndarray,
     feature_names: tuple[str, ...] | list[str],
 ) -> np.ndarray:
-    """Zero-DOF Track 1B sector prior: excess momentum + trend + Sharpe - crowding - vol."""
+    """Zero-DOF Track 1B sector prior: multi-horizon trend + excess momentum + Sharpe + low drawdown."""
     idx = {name: i for i, name in enumerate(feature_names)}
     mats = [
-        feat_np[:, idx["EXCESS_RET_20"], :],
         feat_np[:, idx["TREND_SCORE_20"], :],
+        feat_np[:, idx["TREND_SCORE_60"], :],
+        feat_np[:, idx["EXCESS_RET_20"], :],
         feat_np[:, idx["SHARPE_20"], :],
-        -feat_np[:, idx["AMT_SHARE_Z"], :],
-        -feat_np[:, idx["VOL_20"], :],
+        feat_np[:, idx["DD_20"], :],
     ]
     return rank_average_scores(mats, mask_np)
 
@@ -1122,14 +1122,15 @@ def compute_prior_score_4b(
     mask_np: np.ndarray,
     feature_names: tuple[str, ...] | list[str],
 ) -> np.ndarray:
-    """Zero-DOF Track 4B CB prior: double-low + low premium + low price + underlying momentum."""
+    """Zero-DOF Track 4B CB defensive prior: double-low + low price + low prem + small scale + catch-up + reversal."""
     idx = {name: i for i, name in enumerate(feature_names)}
     mats = [
         feat_np[:, idx["NEG_DOUBLE_LOW"], :],
-        feat_np[:, idx["NEG_PREM_RATE"], :],
         feat_np[:, idx["NEG_CB_PRICE"], :],
-        feat_np[:, idx["STOCK_RET_20"], :],
+        feat_np[:, idx["NEG_PREM_RATE"], :],
+        feat_np[:, idx["NEG_LOG_SCALE"], :],
         feat_np[:, idx["CB_VS_STOCK_5"], :],
+        -feat_np[:, idx["CB_RET_10"], :],
     ]
     return rank_average_scores(mats, mask_np)
 
@@ -1239,7 +1240,8 @@ def compute_referee_weights(
         mn_eff = float(np.min(eff_vals))
         u = mu_eff - 0.40 * sd_eff + 0.25 * mn_eff
         utilities[k] = round(u, 3)
-        if mu_eff > float(knockout_floor) and u > float(knockout_floor) - 0.15:
+        u_floor = float(knockout_floor) - (0.85 if float(knockout_floor) < 0.0 else 0.15)
+        if mu_eff > float(knockout_floor) and u > u_floor:
             survivors.append(k)
 
     def _cap_of(k: str) -> float:

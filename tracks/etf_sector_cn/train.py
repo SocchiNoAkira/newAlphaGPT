@@ -97,7 +97,7 @@ def run_training(
     feat_np = feat_t.detach().cpu().numpy()
     sector_mask_np = _sector_only_mask(panel)
     hfq_open_np = panel["hfq_open"].values.T.astype(np.float64)
-    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, sector_mask_np, horizons=(5, 10, 20), weights=(0.25, 0.45, 0.30))
+    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, sector_mask_np, horizons=(10, 20), weights=(0.45, 0.55))
 
     sp = cfg["splits"]
     tr_s, tr_e = date_idx(dates, sp["train_start"]), date_idx(dates, sp["train_end"], is_end=True)
@@ -114,11 +114,11 @@ def run_training(
     vm = RPNStackVM(VOCAB_1B)
     subexpr_cache: dict[tuple, torch.Tensor] = {}
 
-    def _make_wf_eval(folds_list: list[dict[str, Any]], freq: str):
+    def _make_wf_eval(folds_list: list[dict[str, Any]], freq: str, top_k: int = 3, buffer_rank: int = 5):
         def _eval(score_mat: np.ndarray) -> dict[str, Any]:
             f_metrics, f_details, val_rets_parts = [], [], []
             for fd in folds_list:
-                sim_f = simulate_sector_rotation(score_mat, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=freq, use_market_switch=True)
+                sim_f = simulate_sector_rotation(score_mat, panel, fd["val_s"], fd["val_e"], top_k=top_k, buffer_rank=buffer_rank, rebalance_freq=freq, use_market_switch=True)
                 md = sim_f["metrics"].to_dict()
                 f_metrics.append(md)
                 f_details.append({"name": fd["name"], "val_range": f"{fd['val_start_date']}~{fd['val_end_date']}", "ai_return": md["total_return"], "ai_sharpe": md["sharpe"], "ai_turnover": md["ann_turnover"]})
@@ -132,24 +132,24 @@ def run_training(
 
     prior_mat = compute_prior_score_1b(feat_np, sector_mask_np, FEATURE_NAMES)
     pre24_folds = oos_schedule[0]["internal_folds"]
-    win_freq = "staggered_biweekly"
+    win_tk, win_buf, win_freq = 3, 5, "staggered_biweekly"
     best_shell_sc = -1e9
-    for freq in ("weekly", "staggered_biweekly"):
-        ev_c = _make_wf_eval(pre24_folds, freq)(prior_mat)
-        print(f"  [1B-V2 Shell Race <=2023] freq={freq:18s} | prior_wf={ev_c['wf_score']:.3f} | sh={ev_c['mean_sharpe']:.3f} | to={ev_c['mean_turnover']:.1f}x")
+    for tk, buf, freq in ((3, 5, "weekly"), (3, 5, "staggered_biweekly"), (4, 6, "staggered_biweekly")):
+        ev_c = _make_wf_eval(pre24_folds, freq, top_k=tk, buffer_rank=buf)(prior_mat)
+        print(f"  [1B-V2 Shell Race <=2023] k={tk} buf={buf} freq={freq:18s} | prior_wf={ev_c['wf_score']:.3f} | sh={ev_c['mean_sharpe']:.3f} | to={ev_c['mean_turnover']:.1f}x")
         if ev_c["wf_score"] > best_shell_sc:
-            best_shell_sc, win_freq = ev_c["wf_score"], freq
-    print(f"[1B-V2 Shell Selected] freq={win_freq} (strictly <= {oos_schedule[0]['fit_end_date']})")
+            best_shell_sc, win_tk, win_buf, win_freq = ev_c["wf_score"], tk, buf, freq
+    print(f"[1B-V2 Shell Selected] k={win_tk} | buf={win_buf} | freq={win_freq} (strictly <= {oos_schedule[0]['fit_end_date']})")
 
     def _fit_one_window(spec: dict[str, Any], label: str, capture_seed_runs: bool = False) -> dict[str, Any]:
         fit_s, fit_e = spec["fit_s"], spec["fit_e"]
         in_folds = spec["internal_folds"]
         wf_s_in, wf_e_in = in_folds[0]["val_s"], in_folds[-1]["val_e"]
         rl_end = in_folds[0]["train_e"]
-        wf_eval_fn = _make_wf_eval(in_folds, win_freq)
+        wf_eval_fn = _make_wf_eval(in_folds, win_freq, top_k=win_tk, buffer_rank=win_buf)
 
         def _batch_score_1b_rl(mats: torch.Tensor, use_drop: bool, rng: np.random.Generator) -> torch.Tensor:
-            return batch_score_1b_tensor(mats, panel, fit_s, rl_end, rebalance_freq=win_freq, use_dropout=use_drop, rng=rng)
+            return batch_score_1b_tensor(mats, panel, fit_s, rl_end, rebalance_freq=win_freq, use_dropout=use_drop, rng=rng, top_k=win_tk, buffer_rank=win_buf)
 
         tops_l, infos_l = train_rl_population_gpu(
             track_tag=f"1B-V2:{label}", arch="looped", vocab=VOCAB_1B, feat_t=feat_dev, mask_t=mask_dev,
@@ -210,7 +210,7 @@ def run_training(
         bm_fold_navs = [compute_fold_ew_nav(hfq_open_np, sector_mask_np, fd["val_s"], fd["val_e"]) for fd in in_folds]
 
         def _sim_one_1b(mat: np.ndarray, fd: dict[str, Any]) -> dict[str, Any]:
-            return simulate_sector_rotation(mat, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+            return simulate_sector_rotation(mat, panel, fd["val_s"], fd["val_e"], top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
 
         chosen_a, ev_a, nested_a_sharpes, nested_a_excess_irs = evaluate_nested_a_oof(
             pooled_cands, in_folds, _sim_one_1b,
@@ -288,8 +288,8 @@ def run_training(
 
     bl_f_metrics, wf_v2_metrics, bl_details = [], [], []
     for fd in pre24_folds:
-        sv = simulate_sector_rotation(pre24_blend, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
-        sb = simulate_sector_rotation(prior_mat, panel, fd["val_s"], fd["val_e"], top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+        sv = simulate_sector_rotation(pre24_blend, panel, fd["val_s"], fd["val_e"], top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
+        sb = simulate_sector_rotation(prior_mat, panel, fd["val_s"], fd["val_e"], top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
         wf_v2_metrics.append(sv["metrics"].to_dict())
         bl_f_metrics.append(sb["metrics"].to_dict())
         bl_details.append({"name": fd["name"], "val_range": f"{fd['val_start_date']}~{fd['val_end_date']}", "ai_return": sv["metrics"].total_return, "ai_sharpe": sv["metrics"].sharpe, "ai_turnover": sv["metrics"].ann_turnover, "bl_return": sb["metrics"].total_return, "bl_sharpe": sb["metrics"].sharpe})
@@ -299,25 +299,25 @@ def run_training(
     gate = evaluate_deployment_gate(wf_v2, wf_bl, first_fit["seed_runs"], min_wf_sharpe=0.20, research_only=False)
     print(f"  [1B-V2 Gate] {gate['label']} | {gate['reason']}")
 
-    sim_full = simulate_sector_rotation(stitched_v2, panel, tr_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True, record_trades=True)
+    sim_full = simulate_sector_rotation(stitched_v2, panel, tr_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True, record_trades=True)
     sim_full["metrics"].label = "AlphaGPT-V2三选手"
-    sim_tr = simulate_sector_rotation(stitched_v2, panel, tr_s, tr_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_tr = simulate_sector_rotation(stitched_v2, panel, tr_s, tr_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
     sim_tr["metrics"].label = "AlphaGPT-V2三选手"
-    sim_va = simulate_sector_rotation(stitched_v2, panel, va_s, va_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_va = simulate_sector_rotation(stitched_v2, panel, va_s, va_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
     sim_va["metrics"].label = "AlphaGPT-V2三选手"
-    sim_te = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_te = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
     sim_te["metrics"].label = "AlphaGPT-V2三选手"
 
-    sim_te_a = simulate_sector_rotation(stitched_a, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_te_a = simulate_sector_rotation(stitched_a, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
     sim_te_a["metrics"].label = "选手A:短公式RL(OOS)"
-    sim_te_b = simulate_sector_rotation(stitched_b, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_te_b = simulate_sector_rotation(stitched_b, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
     sim_te_b["metrics"].label = "选手B:Ridge+GBDT(OOS)"
-    sim_te_c = simulate_sector_rotation(stitched_c, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_te_c = simulate_sector_rotation(stitched_c, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
     sim_te_c["metrics"].label = "选手C:经典先验(同壳)"
 
-    p0_m = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq="biweekly", use_market_switch=True, phase_offset=0)["metrics"]
-    p1_m = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq="biweekly", use_market_switch=True, phase_offset=1)["metrics"]
-    ps_m = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq="staggered_biweekly", use_market_switch=True)["metrics"]
+    p0_m = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq="biweekly", use_market_switch=True, phase_offset=0)["metrics"]
+    p1_m = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq="biweekly", use_market_switch=True, phase_offset=1)["metrics"]
+    ps_m = simulate_sector_rotation(stitched_v2, panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq="staggered_biweekly", use_market_switch=True)["metrics"]
     phase_diag = {
         "biweekly_phase0_ret": p0_m.total_return, "biweekly_phase0_sharpe": p0_m.sharpe,
         "biweekly_phase1_ret": p1_m.total_return, "biweekly_phase1_sharpe": p1_m.sharpe,
@@ -335,7 +335,7 @@ def run_training(
     panel_zero["cfg"] = json.loads(json.dumps(cfg))
     panel_zero["cfg"]["rules"]["buy_fee_rate"] = 0.0
     panel_zero["cfg"]["rules"]["slippage_rate"] = 0.0
-    sim_zero_te = simulate_sector_rotation(stitched_v2, panel_zero, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)
+    sim_zero_te = simulate_sector_rotation(stitched_v2, panel_zero, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)
 
     chosen_live_a = live_res["chosen_a"]
     w_each = round(1.0 / max(len(chosen_live_a), 1), 4)
@@ -343,7 +343,7 @@ def run_training(
     for c in chosen_live_a:
         toks = strip_eos(c["tokens"], VOCAB_1B)
         arch_votes[c["arch"]] = arch_votes.get(c["arch"], 0) + 1
-        tm = simulate_sector_rotation(c["mat"], panel, te_s, te_e, top_k=3, buffer_rank=5, rebalance_freq=win_freq, use_market_switch=True)["metrics"].to_dict()
+        tm = simulate_sector_rotation(c["mat"], panel, te_s, te_e, top_k=win_tk, buffer_rank=win_buf, rebalance_freq=win_freq, use_market_switch=True)["metrics"].to_dict()
         ensemble_formulas.append({
             "tokens": toks, "arch": c["arch"],
             "rpn_expr": tokens_to_rpn_str(toks, VOCAB_1B),
@@ -371,9 +371,9 @@ def run_training(
         "version": "v2_phase2", "seed": seed, "n_seeds": len(seeds), "steps_per_arch": steps,
         "device_used": describe_device(dev),
         "winning_arch": ", ".join(f"{k}×{v}" for k, v in arch_votes.items()),
-        "winning_rebalance_freq": win_freq, "ensemble_size": len(ensemble_formulas),
+        "winning_rebalance_freq": win_freq, "winning_top_k": win_tk, "winning_buffer_rank": win_buf, "ensemble_size": len(ensemble_formulas),
         "referee_weights_live": rw, "referee_explanation": live_res["referee"]["explanation_cn"],
-        "strategy_summary": f"V2三选手+裁判(A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}), freq={win_freq}, top_k=3, buffer=5, 大盘开关=CSI300>MA60+宽度≥45%",
+        "strategy_summary": f"V2三选手+裁判(A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}), freq={win_freq}, top_k={win_tk}, buffer={win_buf}, 大盘开关=CSI300>MA60+宽度≥45%",
         "total_cost_rate": cfg["rules"]["buy_fee_rate"] + cfg["rules"]["slippage_rate"],
         "elapsed_sec": round(time.time() - t0_all, 1),
         "arch_search_info": first_fit["arch_info"],
@@ -408,7 +408,7 @@ def run_training(
     }
     v2_model_payload = {
         "version": "v2_phase2", "track_id": cfg["track_id"],
-        "feature_names": list(FEATURE_NAMES), "winning_freq": win_freq,
+        "feature_names": list(FEATURE_NAMES), "winning_freq": win_freq, "winning_top_k": win_tk, "winning_buffer_rank": win_buf,
         "contestant_a_formulas": ensemble_formulas,
         "contestant_b": live_res["model_b"].to_dict(),
         "contestant_c_spec": {"type": "prior_1b_excess_trend_sharpe_lowcrowd_lowvol"},

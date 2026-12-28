@@ -60,7 +60,13 @@ def compute_target_weights_4a(
     spike_lim = float(cfg["rules"]["vol_spike_ratio"])
     held = set(held_set) if held_set else set()
 
-    valid = np.where(mask[:, sig_t])[0]
+    elig = mask[:, sig_t].copy()
+    if "risky_codes" in cfg:
+        risky_set = set(cfg["risky_codes"])
+        for i, c in enumerate(codes):
+            if c not in risky_set:
+                elig[i] = False
+    valid = np.where(elig)[0]
     order = valid[np.argsort(-score_col[valid], kind="mergesort")] if len(valid) else np.array([], dtype=int)
     rk_map = {int(idx): r for r, idx in enumerate(order, 1)}
     ranked_info: list[tuple[int, float, bool]] = []
@@ -274,7 +280,13 @@ def batch_score_bond_tensor(
         for r_i, (s, e) in enumerate(zip(ev_ks, ev_ends)):
             rel_g_np[s:e] = g_cum_np[s:e] / np.maximum(g_cum_np[s - 1], 1e-6)
 
-        trad_r = torch.tensor(mask_np[:, ev_sig_ts], dtype=torch.bool, device=dev)
+        elig_np = mask_np.copy()
+        if "risky_codes" in cfg:
+            risky_set = set(cfg["risky_codes"])
+            for i, c in enumerate(codes):
+                if c not in risky_set:
+                    elig_np[i, :] = False
+        trad_r = torch.tensor(elig_np[:, ev_sig_ts], dtype=torch.bool, device=dev)
         spike_r = torch.tensor(spike_np[:, ev_sig_ts], dtype=torch.bool, device=dev)
         ev_sig_t = torch.tensor(ev_sig_ts, dtype=torch.long, device=dev)
         ev_ks_t = torch.tensor(ev_ks, dtype=torch.long, device=dev)

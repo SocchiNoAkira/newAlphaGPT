@@ -329,16 +329,18 @@ def batch_score_1b_tensor(
     use_dropout: bool = False,
     rng: np.random.Generator | None = None,
     phase_offset: int = 0,
+    top_k: int | None = None,
+    buffer_rank: int | None = None,
 ) -> torch.Tensor:
     """Pure-PyTorch batched GPU anti-cheating scorer for Track 1B ([U, N, T] -> [U], zero syncs!)."""
     if rebalance_freq == "staggered_biweekly":
         s0 = batch_score_1b_tensor(
             scores_b, panel, start_idx, end_idx, rebalance_freq="biweekly",
-            use_dropout=use_dropout, rng=rng, phase_offset=0,
+            use_dropout=use_dropout, rng=rng, phase_offset=0, top_k=top_k, buffer_rank=buffer_rank,
         )
         s1 = batch_score_1b_tensor(
             scores_b, panel, start_idx, end_idx, rebalance_freq="biweekly",
-            use_dropout=False, rng=None, phase_offset=1,
+            use_dropout=False, rng=None, phase_offset=1, top_k=top_k, buffer_rank=buffer_rank,
         )
         return 0.5 * (s0 + s1)
 
@@ -355,8 +357,8 @@ def batch_score_1b_tensor(
     codes = panel["codes"]
     s_idxs = [codes.index(c) for c in cfg["sector_codes"]]
     cash_idx = codes.index(cfg["harbor_cash_code"])
-    top_k = int(cfg["rules"]["top_k"])
-    buffer_rank = int(cfg["rules"]["buffer_rank"])
+    top_k = int(cfg["rules"]["top_k"]) if top_k is None else int(top_k)
+    buffer_rank = int(cfg["rules"]["buffer_rank"]) if buffer_rank is None else int(buffer_rank)
     use_sw = bool(cfg["rules"]["use_market_switch"])
     one_way_cost = float(cfg["rules"]["buy_fee_rate"] + cfg["rules"]["slippage_rate"])
     dom_lim = float(cfg["training"]["dominance_limit"])

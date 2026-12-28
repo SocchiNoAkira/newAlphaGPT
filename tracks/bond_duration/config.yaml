@@ -27,6 +27,7 @@ universe:
   - { code: "510300.SH", name: "沪深300ETF(跷跷板参考)", category: "参考基准", is_bond: false, is_money: false }
 
 traded_codes: ["511090.SH", "511260.SH", "511520.SH", "511010.SH", "511220.SH", "511360.SH", "511880.SH"]
+risky_codes: ["511090.SH", "511260.SH", "511520.SH", "511010.SH", "511220.SH", "511360.SH"]
 equity_ref_code: "510300.SH"
 long_ref_code: "511260.SH"
 harbor_short_code: "511360.SH"

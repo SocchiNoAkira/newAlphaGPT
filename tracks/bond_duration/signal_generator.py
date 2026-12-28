@@ -19,7 +19,7 @@ from core_platform.paths import MODELS_DIR
 from tracks.bond_duration.backtest import compute_target_weights_4a
 from tracks.bond_duration.data_fetcher import load_aligned_panel
 from tracks.bond_duration.factors_ops import FEATURE_NAMES_4A, VOCAB_4A, compute_features_4a
-from tracks.bond_duration.train import _build_raw_tensors, _combine_scores
+from tracks.bond_duration.train import _build_raw_tensors, _combine_scores, _risky_only_mask
 
 
 def generate_signal(offline_only: bool = True, held_codes: set[str] | None = None) -> TrackSignal:
@@ -31,7 +31,7 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
     long_idx = panel["codes"].index(cfg["long_ref_code"])
     cash_idx = panel["codes"].index(cfg["harbor_cash_code"])
     feat_t = partial(compute_features_4a, long_idx=long_idx, cash_idx=cash_idx)(raw_dict, mask_t)
-    mask_np = panel["tradable_mask"]
+    risky_mask_np = _risky_only_mask(panel)
     vm = RPNStackVM(VOCAB_4A)
 
     v2_mod = deployed.get("v2_model")
@@ -39,20 +39,21 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
     if v2_mod:
         feat_np = feat_t.detach().cpu().numpy()
         mats_a = [vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().cpu().numpy() for f in v2_mod["contestant_a_formulas"]]
-        score_a = _combine_scores(mats_a, mask_np) if mats_a else compute_prior_score_4a(feat_np, mask_np, FEATURE_NAMES_4A)
+        score_a = _combine_scores(mats_a, risky_mask_np) if mats_a else compute_prior_score_4a(feat_np, risky_mask_np, FEATURE_NAMES_4A)
         model_b = ContestantBModel.from_dict(v2_mod["contestant_b"])
-        score_b = model_b.predict_rank_matrix(feat_np, mask_np)
-        score_c = compute_prior_score_4a(feat_np, mask_np, FEATURE_NAMES_4A)
+        score_b = model_b.predict_rank_matrix(feat_np, risky_mask_np)
+        score_c = compute_prior_score_4a(feat_np, risky_mask_np, FEATURE_NAMES_4A)
         referee_info = v2_mod["referee"]
-        ens_mat = blend_contestant_scores({"A": score_a, "B": score_b, "C": score_c}, referee_info["weights"], mask_np)
+        ens_mat = blend_contestant_scores({"A": score_a, "B": score_b, "C": score_c}, referee_info["weights"], risky_mask_np)
     else:
-        ens_mat = _combine_scores([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().numpy() for f in formulas], mask_np)
+        ens_mat = _combine_scores([vm.execute(f["tokens"], feat_t, tradable_mask=mask_t).detach().numpy() for f in formulas], risky_mask_np)
 
     t = len(panel["dates"]) - 1
     codes, names, cats = panel["codes"], panel["names"], panel["categories"]
     raw_close = panel["raw_close"].values.T.astype(np.float64)
     rules = cfg["rules"]
     short_idx = codes.index(cfg["harbor_short_code"])
+    cash_idx = codes.index(cfg["harbor_cash_code"])
     top_k = int(rules["top_k"])
 
     if held_codes is None:
@@ -84,6 +85,12 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
             code=codes[short_idx], name=names[codes[short_idx]], category=cats[codes[short_idx]],
             score=0.0, rank=len(candidates) + 1, raw_close=round(float(raw_close[short_idx, t]), 4),
             risk_status="PASS", note="短债避险替补",
+        ))
+    if codes[cash_idx] not in {c.code for c in candidates}:
+        candidates.append(CandidateScore(
+            code=codes[cash_idx], name=names[codes[cash_idx]], category=cats[codes[cash_idx]],
+            score=0.0, rank=len(candidates) + 1, raw_close=round(float(raw_close[cash_idx, t]), 4),
+            risk_status="PASS", note="现金避险替补",
         ))
 
     wt_desc = "、".join(f"{names[k]} {v:.0%}" for k, v in target_weights.items())

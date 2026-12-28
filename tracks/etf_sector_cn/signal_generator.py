@@ -66,9 +66,11 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
         held_codes = {c for c, p in acct.positions.items() if p.shares > 0}
     held_idxs = {codes.index(c) for c in held_codes if c in codes}
 
+    top_k = int(v2_mod.get("winning_top_k", rules["top_k"])) if v2_mod else int(rules["top_k"])
+    buffer_rank = int(v2_mod.get("winning_buffer_rank", rules["buffer_rank"])) if v2_mod else int(rules["buffer_rank"])
     w_arr, _, ranked, exp, breadth = compute_target_weights_1b(
         ens_mat[:, t], panel, t, held_set=held_idxs,
-        top_k=int(rules["top_k"]), buffer_rank=int(rules["buffer_rank"]),
+        top_k=top_k, buffer_rank=buffer_rank,
         use_market_switch=bool(rules.get("use_market_switch", True)),
     )
 

@@ -54,6 +54,17 @@ def _combine_scores(mats: list[np.ndarray], mask_np: np.ndarray) -> np.ndarray:
     return rank_average_scores(mats, mask_np)
 
 
+def _risky_only_mask(panel: dict[str, Any]) -> np.ndarray:
+    mask = panel["tradable_mask"].copy()
+    risky_codes = panel["cfg"].get("risky_codes")
+    if risky_codes:
+        risky_set = set(risky_codes)
+        for i, c in enumerate(panel["codes"]):
+            if c not in risky_set:
+                mask[i, :] = False
+    return mask
+
+
 def run_training(
     seed: int = 42,
     steps_override: int | None = None,
@@ -79,8 +90,9 @@ def run_training(
     mask_dev = mask_t.to(dev, non_blocking=True)
     feat_np = feat_t.detach().cpu().numpy()
     mask_np = panel["tradable_mask"]
+    risky_mask_np = _risky_only_mask(panel)
     hfq_open_np = panel["hfq_open"].values.T.astype(np.float64)
-    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, mask_np, horizons=(10, 20), weights=(0.45, 0.55))
+    target_np, valid_tmask = compute_forward_rank_target(hfq_open_np, risky_mask_np, horizons=(10, 20), weights=(0.45, 0.55))
 
     sp = cfg["splits"]
     tr_s, tr_e = date_idx(dates, sp["train_start"]), date_idx(dates, sp["train_end"], True)
@@ -114,7 +126,7 @@ def run_training(
             return agg
         return _eval
 
-    prior_mat = compute_prior_score_4a(feat_np, mask_np, FEATURE_NAMES_4A)
+    prior_mat = compute_prior_score_4a(feat_np, risky_mask_np, FEATURE_NAMES_4A)
     pre24_folds = oos_schedule[0]["internal_folds"]
     win_mh = 10
     best_mh_sc = -1e9
@@ -179,34 +191,34 @@ def run_training(
                 sd_cands.append(item)
                 pooled_cands.append(item)
             if capture_seed_runs:
-                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, lambda ms: _combine_scores(ms, mask_np), mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.88, max_score_corr=0.72, min_val_sharpe=0.15, eval_cache=wf_eval_cache, cross_seed_bagging=True)
+                sd_ch, sd_ev = select_diverse_ensemble(sd_cands, wf_eval_fn, lambda ms: _combine_scores(ms, risky_mask_np), risky_mask_np, wf_s_in, wf_e_in, max_size=5, min_size=3, max_ret_corr=0.88, max_score_corr=0.72, min_val_sharpe=0.15, eval_cache=wf_eval_cache, cross_seed_bagging=True)
                 seed_runs_out.append({"seed": sd, "wf_score": sd_ev["wf_score"], "val_sharpe": sd_ev["mean_sharpe"], "ensemble_size": len(sd_ch)})
 
-        bm_fold_navs = [compute_fold_ew_nav(hfq_open_np, mask_np, fd["val_s"], fd["val_e"]) for fd in in_folds]
+        bm_fold_navs = [compute_fold_ew_nav(hfq_open_np, risky_mask_np, fd["val_s"], fd["val_e"]) for fd in in_folds]
 
         def _sim_one_4a(mat: np.ndarray, fd: dict[str, Any]) -> dict[str, Any]:
             return simulate_bond_rotation(mat, panel, fd["val_s"], fd["val_e"], top_k=2, buffer_rank=buf_rk, min_hold_days=win_mh, vol_shield=True)
 
         chosen_a, ev_a, nested_a_sharpes, nested_a_excess_irs = evaluate_nested_a_oof(
             pooled_cands, in_folds, _sim_one_4a,
-            lambda ms: _combine_scores(ms, mask_np),
-            mask_np, wf_s_in, wf_e_in,
+            lambda ms: _combine_scores(ms, risky_mask_np),
+            risky_mask_np, wf_s_in, wf_e_in,
             wf_obj_kwargs={"to_cap": 6.0, "to_pen": 0.08, "dom_cap": 0.85},
             select_kwargs={"max_size": 5, "min_size": 3, "max_ret_corr": 0.88, "max_score_corr": 0.72, "min_val_sharpe": 0.20},
             bm_fold_navs=bm_fold_navs,
         )
-        mat_a = _combine_scores([x["mat"] for x in chosen_a], mask_np) if chosen_a else prior_mat.copy()
+        mat_a = _combine_scores([x["mat"] for x in chosen_a], risky_mask_np) if chosen_a else prior_mat.copy()
 
         b_oof_sharpes: list[float] = []
         b_oof_excess_irs: list[float] = []
         for j_fd, fd in enumerate(in_folds):
-            mb_f = ContestantBModel.fit(feat_np, mask_np, target_np, valid_tmask, fd["train_s"], fd["train_e"], FEATURE_NAMES_4A, purge_days=21, seed=seed, device=dev, n_bags=3)
-            pb_f = mb_f.predict_rank_matrix(feat_np, mask_np)
+            mb_f = ContestantBModel.fit(feat_np, risky_mask_np, target_np, valid_tmask, fd["train_s"], fd["train_e"], FEATURE_NAMES_4A, purge_days=21, seed=seed, device=dev, n_bags=3)
+            pb_f = mb_f.predict_rank_matrix(feat_np, risky_mask_np)
             sb_f = _sim_one_4a(pb_f, fd)
             b_oof_sharpes.append(float(sb_f["metrics"].sharpe))
             b_oof_excess_irs.append(compute_fold_excess_ir(sb_f["nav"], bm_fold_navs[j_fd]))
-        model_b = ContestantBModel.fit(feat_np, mask_np, target_np, valid_tmask, fit_s, fit_e, FEATURE_NAMES_4A, purge_days=21, seed=seed, device=dev, n_bags=3)
-        mat_b = model_b.predict_rank_matrix(feat_np, mask_np)
+        model_b = ContestantBModel.fit(feat_np, risky_mask_np, target_np, valid_tmask, fit_s, fit_e, FEATURE_NAMES_4A, purge_days=21, seed=seed, device=dev, n_bags=3)
+        mat_b = model_b.predict_rank_matrix(feat_np, risky_mask_np)
 
         c_oof_sharpes, c_oof_excess_irs = [], []
         for j_fd, fd in enumerate(in_folds):
@@ -242,7 +254,7 @@ def run_training(
         stitched_a[:, ts_y : te_y + 1] = res_y["mat_a"][:, ts_y : te_y + 1]
         stitched_b[:, ts_y : te_y + 1] = res_y["mat_b"][:, ts_y : te_y + 1]
         stitched_c[:, ts_y : te_y + 1] = res_y["mat_c"][:, ts_y : te_y + 1]
-        blend_y = blend_contestant_scores({"A": res_y["mat_a"], "B": res_y["mat_b"], "C": res_y["mat_c"]}, res_y["referee"]["weights"], mask_np)
+        blend_y = blend_contestant_scores({"A": res_y["mat_a"], "B": res_y["mat_b"], "C": res_y["mat_c"]}, res_y["referee"]["weights"], risky_mask_np)
         stitched_v2[:, ts_y : te_y + 1] = blend_y[:, ts_y : te_y + 1]
         referee_history.append({
             "oos_year": spec["year"], "fit_end_date": spec["fit_end_date"],
@@ -255,7 +267,7 @@ def run_training(
 
     live_res = _fit_one_window(live_spec, "LIVE", capture_seed_runs=False)
     assert first_fit is not None
-    pre24_blend = blend_contestant_scores({"A": first_fit["mat_a"], "B": first_fit["mat_b"], "C": first_fit["mat_c"]}, first_fit["referee"]["weights"], mask_np)
+    pre24_blend = blend_contestant_scores({"A": first_fit["mat_a"], "B": first_fit["mat_b"], "C": first_fit["mat_c"]}, first_fit["referee"]["weights"], risky_mask_np)
     stitched_a[:, :te_s] = first_fit["mat_a"][:, :te_s]
     stitched_b[:, :te_s] = first_fit["mat_b"][:, :te_s]
     stitched_c[:, :te_s] = first_fit["mat_c"][:, :te_s]

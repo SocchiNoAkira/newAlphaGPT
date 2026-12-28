@@ -77,6 +77,34 @@ def compute_target_weights_4c(
     return desired, [int(i) for i in order_all]
 
 
+def compute_core_tilt_weights_4c(
+    score_col: np.ndarray,
+    panel: dict[str, Any],
+    sig_t: int,
+    tilt_strength: float = 0.50,
+    vol_floor: float = 0.08,
+) -> tuple[np.ndarray, list[int]]:
+    """Diversified core-satellite target weights across all tradable funds (strictly causal, tie-safe)."""
+    cache = _prepare_fund_cache(panel)
+    mask = panel["tradable_mask"]
+    n = len(panel["codes"])
+    tgt = np.zeros(n, dtype=np.float64)
+    act = np.where(mask[:, sig_t])[0]
+    if len(act) == 0:
+        return tgt, []
+    sc = np.nan_to_num(np.asarray(score_col[act], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    order_all = act[np.argsort(-sc, kind="mergesort")]
+    if len(act) == 1:
+        tgt[act[0]] = 1.0
+        return tgt, [int(act[0])]
+    rk = (pd.Series(sc).rank(method="average").values - 1.0) / max(len(act) - 1, 1)
+    base = 1.0 / np.maximum(cache["vol60"][act, sig_t], float(vol_floor))
+    tilt = (1.0 - float(tilt_strength)) + 2.0 * float(tilt_strength) * rk
+    raw_w = base * tilt
+    tgt[act] = raw_w / max(float(raw_w.sum()), 1e-9)
+    return tgt, [int(i) for i in order_all]
+
+
 def simulate_fund_rotation(
     score_mat: np.ndarray,
     panel: dict[str, Any],
@@ -181,82 +209,156 @@ def simulate_fund_rotation(
             pending_cash_queue = [item for item in pending_cash_queue if can_buy[item[2], sig_t]]
 
         if rebal_pending or (k == 1 and cur_w.sum() < 0.01):
-            held_set = {int(i) for i in np.where(cur_w > 0.01)[0]}
-            desired, _ = compute_target_weights_4c(
-                score_mat[:, sig_t], panel, sig_t, held_set=held_set,
-                top_k=top_k, buffer_rank=buffer_rank, enforce_can_buy=True,
-            )
-            if desired:
-                vol60 = cache["vol60"]
-                if weighting == "inv_vol":
-                    iv = np.array([1.0 / max(float(vol60[di, sig_t]), 0.03) for di in desired], dtype=np.float64)
-                    tgt_shares = iv / max(float(iv.sum()), 1e-9)
-                else:
-                    tgt_shares = np.full(len(desired), 1.0 / len(desired), dtype=np.float64)
-                if cur_w.sum() < 0.01 and not pending_cash_queue:
-                    for idx_d, di in enumerate(desired):
-                        each_w = float(tgt_shares[idx_d])
-                        fill_w = min(each_w, lim_cap) if buy_limited[di, sig_t] else each_w
-                        if fill_w > 0.001:
-                            cur_w[di] = fill_w
-                            entry_ord[di] = cur_ord
-                            bf = float(buy_fees[di])
-                            day_fee += fill_w * bf
-                            day_to += fill_w * 0.5
+            if weighting == "core_tilt":
+                tgt, _ = compute_core_tilt_weights_4c(score_mat[:, sig_t], panel, sig_t)
+                if float(tgt.sum()) > 1e-6:
+                    if cur_w.sum() < 0.01 and not pending_cash_queue:
+                        for i in range(n):
+                            each_w = float(tgt[i])
+                            if each_w <= 0.005:
+                                continue
+                            if not can_buy[i, sig_t]:
+                                pending_cash_queue.append((t + 1, each_w, i))
+                                continue
+                            fill_w = min(each_w, lim_cap) if buy_limited[i, sig_t] else each_w
+                            if fill_w > 0.001:
+                                cur_w[i] = fill_w
+                                entry_ord[i] = cur_ord
+                                bf = float(buy_fees[i])
+                                day_fee += fill_w * bf
+                                day_to += fill_w * 0.5
+                                if record_trades:
+                                    trades.append({
+                                        "signal_date": dates[sig_t], "exec_date": dates[t],
+                                        "code": codes[i], "name": names[codes[i]], "side": "BUY",
+                                        "exec_price": round(float(raw_c[i, t]), 4),
+                                        "shares": int(fill_w * eq_now / max(raw_c[i, t], 1e-4)),
+                                        "fee": round(float(fill_w * eq_now * bf), 2),
+                                        "reason": "底仓倾斜建仓(限额分批)" if buy_limited[i, sig_t] else "底仓倾斜建仓(14:00决策/当日净值确认)",
+                                    })
+                            if each_w - fill_w > 0.005:
+                                pending_cash_queue.append((t + 1, each_w - fill_w, i))
+                        rebal_pending = False
+                    else:
+                        freed = 0.0
+                        blocked_by_lock = False
+                        for i in np.where(cur_w > 0.01)[0]:
+                            excess = float(cur_w[i] - tgt[i])
+                            if excess <= 0.0:
+                                continue
+                            held_cal = (cur_ord - entry_ord[i]) if entry_ord[i] is not None else 999
+                            band = 0.14 if (sell_fees_lt1y[i] > 0.0 and held_cal < 365) else 0.06
+                            if excess <= band:
+                                continue
+                            if not can_sell[i, sig_t] or held_cal < min_hold_days:
+                                blocked_by_lock = True
+                                continue
+                            sell_w = float(cur_w[i]) if (cur_w[i] - excess) < 0.01 else excess
+                            sf = float(sell_fees_lt1y[i]) if held_cal < 365 else 0.0
+                            freed += sell_w * (1.0 - sf)
+                            day_fee += sell_w * sf
+                            day_to += sell_w * 0.5
                             if record_trades:
                                 trades.append({
                                     "signal_date": dates[sig_t], "exec_date": dates[t],
-                                    "code": codes[di], "name": names[codes[di]], "side": "BUY",
-                                    "exec_price": round(float(raw_c[di, t]), 4),
-                                    "shares": int(fill_w * eq_now / max(raw_c[di, t], 1e-4)),
-                                    "fee": round(float(fill_w * eq_now * bf), 2),
-                                    "reason": "初始建仓(限额分批)" if buy_limited[di, sig_t] else "初始建仓(14:00决策/当日净值确认)",
+                                    "code": codes[i], "name": names[codes[i]], "side": "SELL",
+                                    "exec_price": round(float(raw_c[i, t]), 4),
+                                    "shares": int(sell_w * eq_now / max(raw_c[i, t], 1e-4)),
+                                    "fee": round(float(sell_w * eq_now * sf), 2),
+                                    "reason": f"满{held_cal}天减仓倾斜(A类<1年费{sf:.2%})" if sf > 0 else f"满{held_cal}天减仓倾斜(免赎回费)",
                                 })
-                        if each_w - fill_w > 0.005:
-                            pending_cash_queue.append((t + 1, each_w - fill_w, di))
-                    # pending_cash_queue handles any limited remainder cleanly without intra-month churn
-                    rebal_pending = False
-                else:
-                    freed = 0.0
-                    blocked_by_lock = False
-                    for i in np.where(cur_w > 0.01)[0]:
-                        if int(i) in desired:
-                            continue
-                        if not can_sell[i, sig_t]:
-                            blocked_by_lock = True
-                            continue
-                        held_cal = (cur_ord - entry_ord[i]) if entry_ord[i] is not None else 999
-                        if held_cal < min_hold_days:
-                            blocked_by_lock = True
-                            continue
-                        sf = float(sell_fees_lt1y[i]) if held_cal < 365 else 0.0
-                        freed += cur_w[i] * (1.0 - sf)
-                        day_fee += cur_w[i] * sf
-                        day_to += cur_w[i] * 0.5
-                        if record_trades:
-                            trades.append({
-                                "signal_date": dates[sig_t], "exec_date": dates[t],
-                                "code": codes[i], "name": names[codes[i]], "side": "SELL",
-                                "exec_price": round(float(raw_c[i, t]), 4),
-                                "shares": int(cur_w[i] * eq_now / max(raw_c[i, t], 1e-4)),
-                                "fee": round(float(cur_w[i] * eq_now * sf), 2),
-                                "reason": f"满{held_cal}天赎回(A类<1年费{sf:.2%})" if sf > 0 else f"满{held_cal}天赎回(免赎回费)",
-                            })
-                        cur_w[i] = 0.0
-                        entry_ord[i] = None
-                    # Idle cash available to invest (excluding already queued pending cash)
-                    queued_w = sum(x[1] for x in pending_cash_queue)
-                    idle_cash = max(0.0, 1.0 - float(cur_w.sum()) - queued_w - freed)
-                    alloc_cash = freed + (idle_cash if idle_cash > 0.05 else 0.0)
-                    new_targets = [di for di in desired if cur_w[di] < 0.01 and can_buy[di, sig_t]]
-                    if alloc_cash > 0.02 and new_targets:
-                        lag = settle_lag if freed > 0.02 else 0
-                        share_map = {int(di): float(tgt_shares[idx_d]) for idx_d, di in enumerate(desired)}
-                        nt_raw = np.array([share_map.get(int(nt), 1.0) for nt in new_targets], dtype=np.float64)
-                        nt_w = nt_raw / max(float(nt_raw.sum()), 1e-9)
-                        for nt, nw in zip(new_targets, nt_w):
-                            pending_cash_queue.append((t + lag, alloc_cash * float(nw), nt))
-                    rebal_pending = blocked_by_lock
+                            cur_w[i] = max(0.0, float(cur_w[i] - sell_w))
+                            if cur_w[i] < 0.005:
+                                cur_w[i] = 0.0
+                                entry_ord[i] = None
+                        queued_w = sum(x[1] for x in pending_cash_queue)
+                        idle_cash = max(0.0, 1.0 - float(cur_w.sum()) - queued_w - freed)
+                        alloc_cash = freed + (idle_cash if idle_cash > 0.02 else 0.0)
+                        need = np.array([max(0.0, float(tgt[i] - cur_w[i])) if can_buy[i, sig_t] else 0.0 for i in range(n)], dtype=np.float64)
+                        if alloc_cash > 0.01 and float(need.sum()) > 0.01:
+                            lag = settle_lag if freed > 0.01 else 0
+                            add_w = alloc_cash * (need / float(need.sum()))
+                            for i in range(n):
+                                if add_w[i] > 0.002:
+                                    pending_cash_queue.append((t + lag, float(add_w[i]), i))
+                        rebal_pending = blocked_by_lock
+            else:
+                held_set = {int(i) for i in np.where(cur_w > 0.01)[0]}
+                desired, _ = compute_target_weights_4c(
+                    score_mat[:, sig_t], panel, sig_t, held_set=held_set,
+                    top_k=top_k, buffer_rank=buffer_rank, enforce_can_buy=True,
+                )
+                if desired:
+                    vol60 = cache["vol60"]
+                    if weighting == "inv_vol":
+                        iv = np.array([1.0 / max(float(vol60[di, sig_t]), 0.03) for di in desired], dtype=np.float64)
+                        tgt_shares = iv / max(float(iv.sum()), 1e-9)
+                    else:
+                        tgt_shares = np.full(len(desired), 1.0 / len(desired), dtype=np.float64)
+                    if cur_w.sum() < 0.01 and not pending_cash_queue:
+                        for idx_d, di in enumerate(desired):
+                            each_w = float(tgt_shares[idx_d])
+                            fill_w = min(each_w, lim_cap) if buy_limited[di, sig_t] else each_w
+                            if fill_w > 0.001:
+                                cur_w[di] = fill_w
+                                entry_ord[di] = cur_ord
+                                bf = float(buy_fees[di])
+                                day_fee += fill_w * bf
+                                day_to += fill_w * 0.5
+                                if record_trades:
+                                    trades.append({
+                                        "signal_date": dates[sig_t], "exec_date": dates[t],
+                                        "code": codes[di], "name": names[codes[di]], "side": "BUY",
+                                        "exec_price": round(float(raw_c[di, t]), 4),
+                                        "shares": int(fill_w * eq_now / max(raw_c[di, t], 1e-4)),
+                                        "fee": round(float(fill_w * eq_now * bf), 2),
+                                        "reason": "初始建仓(限额分批)" if buy_limited[di, sig_t] else "初始建仓(14:00决策/当日净值确认)",
+                                    })
+                            if each_w - fill_w > 0.005:
+                                pending_cash_queue.append((t + 1, each_w - fill_w, di))
+                        # pending_cash_queue handles any limited remainder cleanly without intra-month churn
+                        rebal_pending = False
+                    else:
+                        freed = 0.0
+                        blocked_by_lock = False
+                        for i in np.where(cur_w > 0.01)[0]:
+                            if int(i) in desired:
+                                continue
+                            if not can_sell[i, sig_t]:
+                                blocked_by_lock = True
+                                continue
+                            held_cal = (cur_ord - entry_ord[i]) if entry_ord[i] is not None else 999
+                            if held_cal < min_hold_days:
+                                blocked_by_lock = True
+                                continue
+                            sf = float(sell_fees_lt1y[i]) if held_cal < 365 else 0.0
+                            freed += cur_w[i] * (1.0 - sf)
+                            day_fee += cur_w[i] * sf
+                            day_to += cur_w[i] * 0.5
+                            if record_trades:
+                                trades.append({
+                                    "signal_date": dates[sig_t], "exec_date": dates[t],
+                                    "code": codes[i], "name": names[codes[i]], "side": "SELL",
+                                    "exec_price": round(float(raw_c[i, t]), 4),
+                                    "shares": int(cur_w[i] * eq_now / max(raw_c[i, t], 1e-4)),
+                                    "fee": round(float(cur_w[i] * eq_now * sf), 2),
+                                    "reason": f"满{held_cal}天赎回(A类<1年费{sf:.2%})" if sf > 0 else f"满{held_cal}天赎回(免赎回费)",
+                                })
+                            cur_w[i] = 0.0
+                            entry_ord[i] = None
+                        # Idle cash available to invest (excluding already queued pending cash)
+                        queued_w = sum(x[1] for x in pending_cash_queue)
+                        idle_cash = max(0.0, 1.0 - float(cur_w.sum()) - queued_w - freed)
+                        alloc_cash = freed + (idle_cash if idle_cash > 0.05 else 0.0)
+                        new_targets = [di for di in desired if cur_w[di] < 0.01 and can_buy[di, sig_t]]
+                        if alloc_cash > 0.02 and new_targets:
+                            lag = settle_lag if freed > 0.02 else 0
+                            share_map = {int(di): float(tgt_shares[idx_d]) for idx_d, di in enumerate(desired)}
+                            nt_raw = np.array([share_map.get(int(nt), 1.0) for nt in new_targets], dtype=np.float64)
+                            nt_w = nt_raw / max(float(nt_raw.sum()), 1e-9)
+                            for nt, nw in zip(new_targets, nt_w):
+                                pending_cash_queue.append((t + lag, alloc_cash * float(nw), nt))
+                        rebal_pending = blocked_by_lock
 
         tos[k] = day_to
         # Step C: UPDATE NAV
@@ -277,6 +379,7 @@ def batch_score_fund_tensor(
     top_k: int = 2,
     buffer_rank: int = 3,
     min_hold_days: int = 30,
+    weighting: str = "equal",
 ) -> torch.Tensor:
     """Pure-PyTorch batched GPU monthly mutual-fund scorer ([U, N, T] -> [U], zero syncs!)."""
     u = scores_b.shape[0]
@@ -329,16 +432,17 @@ def batch_score_fund_tensor(
         trad_r = torch.tensor(mask_np[:, m_sig_ts], dtype=torch.bool, device=dev)
         cbuy_r = torch.tensor(can_buy_np[:, m_sig_ts], dtype=torch.bool, device=dev)
         csell_r = torch.tensor(can_sell_np[:, m_sig_ts], dtype=torch.bool, device=dev)
+        vol60_r = torch.tensor(cache["vol60"][:, m_sig_ts], dtype=torch.float32, device=dev)
         dt_ord_r = [int(x) for x in cache["dt_ordinals"][start_idx + np.array(m_ks, dtype=np.int64)]]
         m_sig_t = torch.tensor(m_sig_ts, dtype=torch.long, device=dev)
         lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
         seg_g_t = torch.tensor(seg_g_np, dtype=torch.float32, device=dev)
         rel_g_t = torch.tensor(rel_g_np, dtype=torch.float32, device=dev)
         ys, ye = precompute_year_bounds(cache["years"][start_idx : end_idx + 1], dev)
-        gc = (trad_r, cbuy_r, csell_r, bf_t, sf_t, dt_ord_r, m_sig_t, lengths_t, seg_g_t, rel_g_t, ys, ye)
+        gc = (trad_r, cbuy_r, csell_r, vol60_r, bf_t, sf_t, dt_ord_r, m_sig_t, lengths_t, seg_g_t, rel_g_t, ys, ye)
         g_cache[g_key] = gc
 
-    trad_r, cbuy_r, csell_r, bf_t, sf_t, dt_ord_r, m_sig_t, lengths_t, seg_g_t, rel_g_t, ys, ye = gc
+    trad_r, cbuy_r, csell_r, vol60_r, bf_t, sf_t, dt_ord_r, m_sig_t, lengths_t, seg_g_t, rel_g_t, ys, ye = gc
     r_cnt = int(m_sig_t.numel())
     lengths_f = lengths_t.to(torch.float32)
 
@@ -365,37 +469,78 @@ def batch_score_fund_tensor(
         cb_j = cbuy_r[:, r].unsqueeze(0)
         cs_j = csell_r[:, r].unsqueeze(0)
 
-        kept = held & (rank_pos[:, :, r] <= buffer_rank) & vj
-        slots_rem = (top_k - kept.sum(dim=1)).clamp(min=0)
-        cand_ok = (~kept) & vj & cb_j
-        s_idx_j = sorted_all[:, :, r]
-        cand_s = torch.gather(cand_ok, 1, s_idx_j)
-        pick_s = cand_s & (torch.cumsum(cand_s.to(torch.long), dim=1) <= slots_rem.unsqueeze(1))
-        pick_orig = torch.zeros_like(kept)
-        pick_orig.scatter_(1, s_idx_j, pick_s)
-        desired = kept | pick_orig
+        if weighting == "core_tilt":
+            vj_f = vj.to(torch.float32)
+            n_act = vj_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            rk = ((n_act - rank_pos[:, :, r].to(torch.float32)).clamp(min=0.0)) / (n_act - 1.0).clamp(min=1.0)
+            base = vj_f / vol60_r[:, r].clamp(min=0.08).unsqueeze(0)
+            tilt = 0.50 + 1.00 * rk
+            raw_t = base * tilt
+            tgt = raw_t / raw_t.sum(dim=1, keepdim=True).clamp(min=1e-9)
 
-        held_cal = torch.where(entry_ord >= 0, ord_now - entry_ord, torch.full_like(entry_ord, 999))
-        do_sell = held & (~desired) & cs_j & (held_cal >= min_hold_days)
-        sf_eff = torch.where(held_cal < 365, sf_t.unsqueeze(0), torch.zeros_like(cur_w))
-        sell_amt = torch.where(do_sell, cur_w, torch.zeros_like(cur_w))
-        sell_fee = (sell_amt * sf_eff).sum(dim=1)
-        freed = (sell_amt * (1.0 - sf_eff)).sum(dim=1)
-        after_w = torch.where(do_sell, torch.zeros_like(cur_w), cur_w)
-        entry_ord = torch.where(do_sell, torch.full_like(entry_ord, -1), entry_ord)
+            is_init = (cur_w.sum(dim=1, keepdim=True) < 0.01)
+            init_buy = torch.where((tgt > 0.005) & cb_j, tgt, torch.zeros_like(tgt))
 
-        idle_cash = (1.0 - after_w.sum(dim=1) - sell_amt.sum(dim=1)).clamp(min=0.0)
-        alloc_cash = freed + torch.where(idle_cash > 0.05, idle_cash, torch.zeros_like(idle_cash))
-        buy_tgt = desired & (after_w < 0.01) & cb_j
-        bt_f = buy_tgt.to(torch.float32)
-        bt_cnt = bt_f.sum(dim=1, keepdim=True).clamp(min=1.0)
-        buy_amt = bt_f * (alloc_cash.unsqueeze(1) / bt_cnt)
-        buy_fee = (buy_amt * bf_t.unsqueeze(0)).sum(dim=1)
-        new_w = after_w + buy_amt
-        entry_ord = torch.where(buy_amt > 0.001, torch.full_like(entry_ord, ord_now), entry_ord)
+            held_cal = torch.where(entry_ord >= 0, ord_now - entry_ord, torch.full_like(entry_ord, 999))
+            band = torch.where((sf_t.unsqueeze(0) > 0.0) & (held_cal < 365), torch.full_like(cur_w, 0.14), torch.full_like(cur_w, 0.06))
+            excess = (cur_w - tgt).clamp(min=0.0)
+            do_trim = (~is_init) & held & cs_j & (held_cal >= min_hold_days) & (excess > band)
+            sell_raw = torch.where((cur_w - excess) < 0.01, cur_w, excess)
+            sell_amt = torch.where(do_trim, sell_raw, torch.zeros_like(cur_w))
+            sf_eff = torch.where(held_cal < 365, sf_t.unsqueeze(0), torch.zeros_like(cur_w))
+            sell_fee = (sell_amt * sf_eff).sum(dim=1)
+            freed = (sell_amt * (1.0 - sf_eff)).sum(dim=1)
+            after_w = cur_w - sell_amt
+            clear_m = after_w < 0.005
+            after_w = torch.where(clear_m, torch.zeros_like(after_w), after_w)
+            entry_ord = torch.where(clear_m & do_trim, torch.full_like(entry_ord, -1), entry_ord)
 
-        day_to = 0.5 * (sell_amt.sum(dim=1) + buy_amt.sum(dim=1))
-        day_fee = sell_fee + buy_fee
+            idle_cash = (1.0 - after_w.sum(dim=1) - freed).clamp(min=0.0)
+            alloc_cash = freed + torch.where(idle_cash > 0.02, idle_cash, torch.zeros_like(idle_cash))
+            need = torch.where(cb_j, (tgt - after_w).clamp(min=0.0), torch.zeros_like(cur_w))
+            need_sum = need.sum(dim=1, keepdim=True)
+            can_alloc = (~is_init.squeeze(1)) & (alloc_cash > 0.01) & (need_sum.squeeze(1) > 0.01)
+            reb_buy = torch.where(can_alloc.unsqueeze(1), need * (alloc_cash.unsqueeze(1) / need_sum.clamp(min=1e-9)), torch.zeros_like(cur_w))
+
+            buy_amt = torch.where(is_init, init_buy, reb_buy)
+            buy_fee = (buy_amt * bf_t.unsqueeze(0)).sum(dim=1)
+            new_w = torch.where(is_init, init_buy, after_w + reb_buy)
+            entry_ord = torch.where((buy_amt > 0.002) & (entry_ord < 0), torch.full_like(entry_ord, ord_now), entry_ord)
+
+            day_to = 0.5 * (sell_amt.sum(dim=1) + buy_amt.sum(dim=1))
+            day_fee = sell_fee + buy_fee
+        else:
+            kept = held & (rank_pos[:, :, r] <= buffer_rank) & vj
+            slots_rem = (top_k - kept.sum(dim=1)).clamp(min=0)
+            cand_ok = (~kept) & vj & cb_j
+            s_idx_j = sorted_all[:, :, r]
+            cand_s = torch.gather(cand_ok, 1, s_idx_j)
+            pick_s = cand_s & (torch.cumsum(cand_s.to(torch.long), dim=1) <= slots_rem.unsqueeze(1))
+            pick_orig = torch.zeros_like(kept)
+            pick_orig.scatter_(1, s_idx_j, pick_s)
+            desired = kept | pick_orig
+
+            held_cal = torch.where(entry_ord >= 0, ord_now - entry_ord, torch.full_like(entry_ord, 999))
+            do_sell = held & (~desired) & cs_j & (held_cal >= min_hold_days)
+            sf_eff = torch.where(held_cal < 365, sf_t.unsqueeze(0), torch.zeros_like(cur_w))
+            sell_amt = torch.where(do_sell, cur_w, torch.zeros_like(cur_w))
+            sell_fee = (sell_amt * sf_eff).sum(dim=1)
+            freed = (sell_amt * (1.0 - sf_eff)).sum(dim=1)
+            after_w = torch.where(do_sell, torch.zeros_like(cur_w), cur_w)
+            entry_ord = torch.where(do_sell, torch.full_like(entry_ord, -1), entry_ord)
+
+            idle_cash = (1.0 - after_w.sum(dim=1) - sell_amt.sum(dim=1)).clamp(min=0.0)
+            alloc_cash = freed + torch.where(idle_cash > 0.05, idle_cash, torch.zeros_like(idle_cash))
+            buy_tgt = desired & (after_w < 0.01) & cb_j
+            bt_f = buy_tgt.to(torch.float32)
+            bt_cnt = bt_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            buy_amt = bt_f * (alloc_cash.unsqueeze(1) / bt_cnt)
+            buy_fee = (buy_amt * bf_t.unsqueeze(0)).sum(dim=1)
+            new_w = after_w + buy_amt
+            entry_ord = torch.where(buy_amt > 0.001, torch.full_like(entry_ord, ord_now), entry_ord)
+
+            day_to = 0.5 * (sell_amt.sum(dim=1) + buy_amt.sum(dim=1))
+            day_fee = sell_fee + buy_fee
         to_r[:, r] = day_to
         fee_r[:, r] = day_fee
         nav_seg_anchor[:, r] = nav_cur

@@ -108,12 +108,11 @@ def run_training(
     prior_mat = compute_prior_score_4c(feat_np, mask_np, FEATURE_NAMES_4C)
     pre24_folds = oos_schedule[0]["internal_folds"]
     best_cfg, best_sc = (2, "equal"), -1e9
-    for tk in (2, 3):
-        for wt in ("equal", "inv_vol"):
-            ev_c = _make_wf_eval(pre24_folds, tk, wt)(prior_mat)
-            print(f"  [4C-V2 Shell Race <=2023] top_k={tk} wt={wt:7s} | prior_wf={ev_c['wf_score']:.3f} | sh={ev_c['mean_sharpe']:.3f} | to={ev_c['mean_turnover']:.1f}x")
-            if ev_c["wf_score"] > best_sc:
-                best_sc, best_cfg = ev_c["wf_score"], (tk, wt)
+    for tk, wt in ((2, "equal"), (2, "inv_vol"), (3, "equal"), (3, "inv_vol"), (len(panel["codes"]), "core_tilt")):
+        ev_c = _make_wf_eval(pre24_folds, tk, wt)(prior_mat)
+        print(f"  [4C-V2 Shell Race <=2023] top_k={tk} wt={wt:9s} | prior_wf={ev_c['wf_score']:.3f} | sh={ev_c['mean_sharpe']:.3f} | to={ev_c['mean_turnover']:.1f}x")
+        if ev_c["wf_score"] > best_sc:
+            best_sc, best_cfg = ev_c["wf_score"], (tk, wt)
     win_tk, win_wt = best_cfg
     print(f"[4C-V2 Shell Selected] top_k={win_tk} | wt={win_wt} (strictly <= {oos_schedule[0]['fit_end_date']})")
 
@@ -125,7 +124,7 @@ def run_training(
         wf_eval_fn = _make_wf_eval(in_folds, win_tk, win_wt)
 
         def _batch_score_fund_rl(mats: torch.Tensor, _drop: bool, _rng: np.random.Generator) -> torch.Tensor:
-            return batch_score_fund_tensor(mats, panel, fit_s, rl_end)
+            return batch_score_fund_tensor(mats, panel, fit_s, rl_end, top_k=win_tk, buffer_rank=win_tk + 1, weighting=win_wt)
 
         tops_l, infos_l = train_rl_population_gpu(
             track_tag=f"4C-V2:{label}", arch="looped", vocab=VOCAB_4C, feat_t=feat_dev, mask_t=mask_dev,
@@ -305,6 +304,7 @@ def run_training(
     trades_df = pd.DataFrame(sim_full["trades"])
 
     rw = live_res["referee"]["weights"]
+    shell_desc = f"monthly core_tilt(全池低波底仓+AI排序倾斜, <1年14%护栏)" if win_wt == "core_tilt" else f"monthly top_k={win_tk}, wt={win_wt}"
     run_meta = {
         "track_id": cfg["track_id"], "track_name": cfg["track_name"],
         "snapshot_id": cfg["snapshot_id"], "snapshot_sha256": panel["manifest"]["combined_sha256"],
@@ -313,7 +313,7 @@ def run_training(
         "winning_arch": ", ".join(f"{k}×{v}" for k, v in arch_votes.items()),
         "winning_top_k": win_tk, "winning_weighting": win_wt, "ensemble_size": len(ensemble_formulas),
         "referee_weights_live": rw, "referee_explanation": live_res["referee"]["explanation_cn"],
-        "strategy_summary": f"V2三选手+裁判(A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}), monthly top_k={win_tk}, wt={win_wt}, min_hold=30d, T+2 settle",
+        "strategy_summary": f"V2三选手+裁判(A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}), {shell_desc}, min_hold=30d, T+2 settle",
         "total_cost_rate": float(cfg["rules"]["buy_fee_rate"]),
         "elapsed_sec": round(time.time() - t0_all, 1),
         "arch_search_info": first_fit["arch_info"],
