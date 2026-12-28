@@ -44,23 +44,6 @@ class CandidateScore:
 
 
 @dataclass
-class FormulaSummary:
-    tokens: list[int]
-    rpn_expr: str
-    readable_expr: str
-    chinese_explanation: str
-    weight: float = 1.0
-    train_score: float = 0.0
-    val_score: float = 0.0
-    test_score: float = 0.0
-    val_metrics: dict[str, Any] = field(default_factory=dict)
-    test_metrics: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
 class TrackSignal:
     track_id: str
     track_name: str

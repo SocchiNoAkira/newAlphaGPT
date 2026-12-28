@@ -8,7 +8,6 @@ from core_platform.core_utils.causal import (
     cs_zscore,
     rolling_downside_vol,
     rolling_drawdown,
-    rolling_mad_norm,
     rolling_slope_r2,
     ts_decay_linear,
     ts_delay,
@@ -139,15 +138,3 @@ def compute_features_1a(raw_dict: dict[str, torch.Tensor], tradable_mask: torch.
     feats = torch.nan_to_num(feats, nan=0.0, posinf=3.5, neginf=-3.5)
     mask_f = tradable_mask.unsqueeze(1).to(feats.dtype)
     return feats * mask_f
-
-
-def compute_overheat_z_1a(
-    raw_dict: dict[str, torch.Tensor],
-    tradable_mask: torch.Tensor,
-    window: int = 120,
-) -> torch.Tensor:
-    """Optional strictly-causal self-thermal overheat brake (outer throttle, separate from ranking features)."""
-    c = _fill_pre_ipo_with_first_valid(raw_dict["hfq_close"])
-    ret_20 = _safe_log_ret(c, 20)
-    z = rolling_mad_norm(ret_20, window=window, clamp_val=5.0)
-    return torch.nan_to_num(z, nan=0.0) * tradable_mask.to(z.dtype)

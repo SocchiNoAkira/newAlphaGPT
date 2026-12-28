@@ -1,14 +1,12 @@
 """Track 4A (Bond ETF Duration Rotation) causal factor pack & vocabulary."""
 from __future__ import annotations
 
-import numpy as np
 import torch
 
 from core_platform.core_utils.causal import (
     cs_rank,
     cs_zscore,
     rolling_drawdown,
-    rolling_mad_norm,
     ts_delay,
     ts_mean,
     ts_rank,

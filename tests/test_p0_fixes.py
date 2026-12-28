@@ -1,7 +1,6 @@
 """Comprehensive P0 regression tests verifying every fix from Plan B."""
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import tempfile

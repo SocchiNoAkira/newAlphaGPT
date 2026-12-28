@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +15,6 @@ from core_platform.core_utils.v2_engine import (
     build_expanding_oos_schedule,
     compute_forward_rank_target,
     compute_prior_score_1a,
-    compute_prior_score_3,
     compute_referee_weights,
 )
 from core_platform.core_utils.validation import (

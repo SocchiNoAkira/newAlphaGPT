@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import html
 import json
+import sys
 from pathlib import Path
 from typing import Any
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 import pandas as pd
 import plotly.express as px
@@ -12,16 +17,17 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core_platform.beginner_advisor import (
-    build_starter_portfolios,
+    build_adaptive_portfolio,
     evaluate_drawdown_circuit_breaker,
+    evaluate_holdings_action_plan,
     get_track_compliance_alerts,
+    load_user_holdings,
+    save_user_holdings,
     simulate_real_capital_plan,
 )
 from core_platform.glossary import (
     GLOSSARY_CATEGORIES,
-    GLOSSARY_TERMS,
     GlossaryTerm,
-    get_terms_by_keys,
     search_glossary,
 )
 from core_platform.notifier import NotificationManager
@@ -34,7 +40,7 @@ from core_platform.paths import (
     SIGNALS_DIR,
     TRACKS_DIR,
 )
-from core_platform.registry import discover_tracks
+from core_platform.registry import discover_tracks, track_sort_key
 
 st.set_page_config(
     page_title="newAlphaGPT 个人理财量化指挥台",
@@ -72,10 +78,13 @@ st.markdown(
   }
 
   /* Main content spacing */
-  .main .block-container {
+  .main .block-container,
+  div[data-testid="stMainBlockContainer"] {
     padding-top: 1.4rem;
     padding-bottom: 2.5rem;
-    max-width: 1320px;
+    padding-left: 1.8rem;
+    padding-right: 1.8rem;
+    max-width: 100% !important;
   }
 
   /* Hero Header Card */
@@ -268,6 +277,99 @@ st.markdown(
     line-height: 1.5;
   }
 
+  /* Clean Responsive Fintech Table — wraps text & never clips the rightmost column */
+  .clean-tbl-wrap {
+    width: 100%;
+    overflow-x: auto;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+    margin: 4px 0 14px 0;
+    box-sizing: border-box;
+  }
+  .clean-tbl-wrap.scrollable-y {
+    max-height: 460px;
+    overflow-y: auto;
+  }
+  table.clean-tbl {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+  }
+  table.clean-tbl thead th {
+    background: #f8fafc;
+    color: #334155;
+    font-weight: 700;
+    font-size: 11.5px;
+    text-align: left;
+    padding: 8px 4.5px;
+    border-bottom: 1.5px solid #cbd5e1;
+    white-space: nowrap;
+    vertical-align: bottom;
+    line-height: 1.35;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  table.clean-tbl tbody td {
+    padding: 7px 4.5px;
+    border-bottom: 1px solid #eef2f7;
+    vertical-align: top;
+    white-space: nowrap;
+  }
+  table.clean-tbl tbody tr:last-child td {
+    border-bottom: none;
+  }
+  table.clean-tbl tbody tr:nth-child(even) td {
+    background: #fbfdff;
+  }
+  table.clean-tbl tbody tr:hover td {
+    background: #eff6ff;
+  }
+  table.clean-tbl th:first-child,
+  table.clean-tbl td:first-child {
+    padding-left: 8px;
+  }
+  table.clean-tbl th:last-child,
+  table.clean-tbl td:last-child {
+    padding-right: 10px;
+  }
+  table.clean-tbl td.col-wrap-wide {
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    min-width: 145px;
+    max-width: 340px;
+  }
+  table.clean-tbl td.col-wrap {
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    min-width: 96px;
+    max-width: 210px;
+  }
+  table.clean-tbl td.col-wrap-sm {
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    min-width: 56px;
+  }
+  table.clean-tbl td.col-code {
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: normal;
+    min-width: 68px;
+  }
+  table.clean-tbl thead th.col-num,
+  table.clean-tbl tbody td.col-num {
+    text-align: right;
+  }
+
   /* Clean Tabs */
   button[data-baseweb="tab"] {
     font-weight: 600 !important;
@@ -296,6 +398,81 @@ def render_hero(pill: str, title: str, subtitle: str) -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+_WRAP_WIDE_COLS = {
+    "小白提示", "原因与提醒", "说明与建议", "未入选原因", "建议动作",
+    "交易原因", "分年收益", "说明", "备注", "摘要",
+}
+_WRAP_MED_COLS = {
+    "标的名称", "标的 / 替代品名称", "基金名称", "专线名称", "专线", "组合角色",
+    "策略名称", "最强基线", "基金", "渠道", "份额费用",
+}
+_WRAP_SM_COLS = {
+    "来源专线", "状态", "动作状态", "部署评级", "熔断状态", "回撤熔断",
+    "执行状态", "角色定位", "验证区间", "推荐参考代码", "名称",
+}
+_NUM_COL_KEYWORDS = (
+    "金额", "成交", "余钱", "佣金", "手续费", "现价", "门槛", "份数",
+    "配比", "权重", "占比", "收益", "波动", "夏普", "索提诺", "回撤",
+    "卡尔玛", "胜率", "换手", "笔数", "得分", "排名", "天数", "买入",
+    "卖出", "均价", "市值", "盈亏", "比例", "分位", "倍数", "公式数",
+    "均值", "成本", "最新价", "溢价率", "净值", "投入", "参考",
+)
+
+
+def render_clean_table(df: pd.DataFrame, max_height: int | None = None) -> None:
+    """Render a full-width, text-wrapping HTML table that never clips the rightmost column."""
+    if df is None or df.empty:
+        st.caption("暂无可展示的数据。")
+        return
+
+    cols = [str(c) for c in df.columns]
+    n_cols = len(cols)
+    th_classes: list[str] = []
+    td_classes: list[str] = []
+
+    for idx, col_name in enumerate(cols):
+        is_last = idx == n_cols - 1
+        max_len = int(df.iloc[:, idx].map(lambda v: len(str(v)) if pd.notna(v) else 0).max()) if len(df) else 0
+        if col_name == "代码":
+            td_classes.append("col-code")
+            th_classes.append("")
+        elif col_name in _WRAP_WIDE_COLS or (is_last and max_len > 10):
+            td_classes.append("col-wrap-wide")
+            th_classes.append("")
+        elif col_name in _WRAP_MED_COLS:
+            td_classes.append("col-wrap")
+            th_classes.append("")
+        elif col_name in _WRAP_SM_COLS:
+            td_classes.append("col-wrap-sm")
+            th_classes.append("")
+        elif any(kw in col_name for kw in _NUM_COL_KEYWORDS):
+            td_classes.append("col-num")
+            th_classes.append("col-num")
+        else:
+            td_classes.append("col-wrap-sm" if max_len > 14 else "")
+            th_classes.append("")
+
+    use_scroll_y = (max_height is not None) or (len(df) > 15)
+    wrap_cls = "clean-tbl-wrap scrollable-y" if use_scroll_y else "clean-tbl-wrap"
+    style_attr = f' style="max-height:{int(max_height)}px"' if max_height is not None else ""
+
+    parts: list[str] = [f'<div class="{wrap_cls}"{style_attr}><table class="clean-tbl"><thead><tr>']
+    for col_name, tcls in zip(cols, th_classes):
+        cls_attr = f' class="{tcls}"' if tcls else ""
+        parts.append(f"<th{cls_attr}>{_esc(col_name)}</th>")
+    parts.append("</tr></thead><tbody>")
+
+    for row in df.itertuples(index=False, name=None):
+        parts.append("<tr>")
+        for val, dcls in zip(row, td_classes):
+            txt = "—" if (val is None or (isinstance(val, float) and pd.isna(val)) or str(val) == "") else str(val)
+            cls_attr = f' class="{dcls}"' if dcls else ""
+            parts.append(f"<td{cls_attr}>{_esc(txt)}</td>")
+        parts.append("</tr>")
+    parts.append("</tbody></table></div>")
+    st.markdown("".join(parts), unsafe_allow_html=True)
 
 
 def render_kpi_row(cards: list[dict[str, str]]) -> None:
@@ -348,17 +525,6 @@ def _render_glossary_card_html(item: GlossaryTerm) -> str:
     )
 
 
-def render_inline_glossary_popover(button_label: str, term_keys: list[str], intro: str = "") -> None:
-    """Click-to-open inline popover explaining the exact financial terms used in this section."""
-    with st.popover(button_label, use_container_width=False):
-        if intro:
-            st.caption(intro)
-        terms = get_terms_by_keys(term_keys)
-        html_blocks = "".join(_render_glossary_card_html(t) for t in terms)
-        st.markdown(html_blocks, unsafe_allow_html=True)
-        st.caption("💡 想查更多金融词汇？点击左侧栏「📖 打开大白话词典弹窗」随时搜索！")
-
-
 @st.dialog("📖 小白大白话金融词典（随时查不懂的词）", width="large")
 def open_glossary_dialog() -> None:
     st.caption("完全不懂金融和量化也没关系！输入任意看不懂的词（例如：免五、整手、夏普、QDII、回撤、C类），秒看生活大白话解释。")
@@ -373,14 +539,15 @@ def open_glossary_dialog() -> None:
     st.markdown("".join(_render_glossary_card_html(t) for t in hits), unsafe_allow_html=True)
 
 
-def style_plotly(fig: go.Figure, height: int = 380) -> go.Figure:
+def style_plotly(fig: go.Figure, height: int = 380, bottom_margin: int = 72) -> go.Figure:
     fig.update_layout(
         template="plotly_white",
         height=height,
-        margin=dict(l=16, r=16, t=48, b=16),
+        title=dict(y=0.96, yanchor="top", x=0.01, xanchor="left", font=dict(size=14, color="#0f172a")),
+        margin=dict(l=20, r=20, t=52, b=bottom_margin),
         paper_bgcolor="rgba(255,255,255,1)",
         plot_bgcolor="rgba(248,250,252,0.7)",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5, font=dict(size=12)),
         font=dict(family="PingFang SC, Microsoft YaHei, sans-serif", size=12, color="#1e293b"),
     )
     fig.update_xaxes(showgrid=True, gridcolor="#e2e8f0", gridwidth=1)
@@ -388,17 +555,21 @@ def style_plotly(fig: go.Figure, height: int = 380) -> go.Figure:
     return fig
 
 
-def _format_order_df(orders: list[dict[str, Any]], currency: str = "CNY") -> pd.DataFrame:
+def _format_order_df(orders: list[dict[str, Any]], currency: str = "CNY", show_source: bool = False) -> pd.DataFrame:
     sym = "$" if currency == "USD" else "¥"
     formatted = []
     for o in orders:
-        formatted.append({
+        row: dict[str, Any] = {
             "代码": o["代码"],
-            "标的 / 替代品名称": o["名称"],
+            "标的名称": o["名称"],
+        }
+        if show_source:
+            row["来源专线"] = o.get("来源专线", "—")
+        row.update({
             "目标配比": f"{o['目标权重']:.1%}",
             "计划金额": f"{sym}{o['目标金额']:,.0f}",
             "参考现价": f"{sym}{o['参考现价']:.3f}",
-            "每手(最低买入门槛)": f"{sym}{o['每手成本']:,.0f}",
+            "每手门槛": f"{sym}{o['每手成本']:,.0f}",
             "可买份数": f"{o['可买份数']:,}",
             "实际成交": f"{sym}{o['实际成交额']:,.0f}",
             "碎股余钱": f"{sym}{o['碎股余钱']:,.0f}",
@@ -406,13 +577,14 @@ def _format_order_df(orders: list[dict[str, Any]], currency: str = "CNY") -> pd.
             "状态": o["执行状态"],
             "小白提示": o["小白备注"] or "—",
         })
+        formatted.append(row)
     return pd.DataFrame(formatted)
 
 
 def _format_alipay_df(orders: list[dict[str, Any]]) -> pd.DataFrame:
     formatted = []
     for o in orders:
-        formatted.append({
+        row: dict[str, Any] = {
             "角色定位": o["角色定位"],
             "推荐参考代码": o["基金代码"],
             "基金名称": o["基金名称"],
@@ -422,68 +594,434 @@ def _format_alipay_df(orders: list[dict[str, Any]]) -> pd.DataFrame:
             "近1年估值分位": o["估值分位参考"],
             "本期定投倍数": o["本期定投倍数"],
             "每月定投参考": f"¥{o['每月定投参考(元)']:,.0f}",
+        }
+        if "来源专线" in o:
+            row["来源专线"] = o["来源专线"]
+        formatted.append(row)
+    return pd.DataFrame(formatted)
+
+
+def _format_candidates_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    formatted = []
+    for c in rows:
+        prem = c.get("premium_rate")
+        st_raw = str(c.get("risk_status", "")).upper()
+        st_cn = "✅ 合格" if st_raw == "PASS" else ("🚫 已拦截" if st_raw == "BLOCKED" else st_raw)
+        formatted.append({
+            "代码": c.get("code", ""),
+            "名称": c.get("name", ""),
+            "分类": c.get("category", ""),
+            "排名": c.get("rank", ""),
+            "综合得分": round(float(c.get("score", 0.0)), 4) if c.get("score") is not None else "—",
+            "最新价": round(float(c.get("raw_close", 0.0)), 3) if c.get("raw_close") is not None else "—",
+            "溢价率": f"{float(prem):+.2%}" if prem is not None else "—",
+            "风控状态": st_cn,
+            "说明与建议": c.get("note", "") or "—",
         })
     return pd.DataFrame(formatted)
 
 
-# ===== Data Loading =====
+def _format_metrics_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    formatted = []
+    for m in rows:
+        yr = m.get("yearly_returns") or {}
+        yr_str = " / ".join(f"{k}:{float(v):+.1%}" for k, v in sorted(yr.items())) if isinstance(yr, dict) and yr else "—"
+        formatted.append({
+            "策略名称": m.get("label", ""),
+            "开始日期": m.get("start_date", ""),
+            "结束日期": m.get("end_date", ""),
+            "交易天数": m.get("days", ""),
+            "总收益": f"{float(m.get('total_return', 0.0)):+.2%}",
+            "年化收益": f"{float(m.get('ann_return', 0.0)):+.2%}",
+            "年化波动": f"{float(m.get('ann_vol', 0.0)):.2%}",
+            "夏普比率": round(float(m.get("sharpe", 0.0)), 3),
+            "索提诺": round(float(m.get("sortino", 0.0)), 3),
+            "最大回撤": f"{float(m.get('max_drawdown', 0.0)):.2%}",
+            "卡尔玛": round(float(m.get("calmar", 0.0)), 3),
+            "日胜率": f"{float(m.get('daily_win_rate', 0.0)):.1%}",
+            "年化换手": f"{float(m.get('ann_turnover', 0.0)):.1f}x",
+            "单品最高占比": f"{float(m.get('dominance_ratio', 0.0)):.1%}",
+            "成交笔数": m.get("total_trades", 0),
+            "分年收益": yr_str,
+        })
+    return pd.DataFrame(formatted)
+
+
+def _format_folds_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    formatted = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "验证折次": r.get("name", ""),
+            "验证区间": r.get("val_range", ""),
+            "AI 收益": f"{float(r.get('ai_return', 0.0)):+.2%}",
+            "AI 夏普": round(float(r.get("ai_sharpe", 0.0)), 3),
+            "AI 换手": f"{float(r.get('ai_turnover', 0.0)):.1f}x",
+        }
+        if "bl_return" in r:
+            item["基线收益"] = f"{float(r.get('bl_return', 0.0)):+.2%}"
+        if "bl_sharpe" in r:
+            item["基线夏普"] = round(float(r.get("bl_sharpe", 0.0)), 3)
+        formatted.append(item)
+    return pd.DataFrame(formatted)
+
+
+def _format_seeds_df(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    formatted = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "随机种子": r.get("seed", ""),
+            "滚动综合分": round(float(r.get("wf_score", 0.0)), 3) if r.get("wf_score") is not None else "—",
+            "验证夏普": round(float(r.get("val_sharpe", 0.0)), 3) if r.get("val_sharpe") is not None else "—",
+            "入选公式数": r.get("ensemble_size", "—"),
+        }
+        if "test_return" in r:
+            item["盲测收益"] = f"{float(r['test_return']):+.2%}"
+        formatted.append(item)
+    return pd.DataFrame(formatted)
+
+
+def _format_positions_df(rows: list[dict[str, Any]], cur_sym: str = "¥") -> pd.DataFrame:
+    formatted = []
+    for p in rows:
+        formatted.append({
+            "代码": p.get("code", ""),
+            "名称": p.get("name", ""),
+            "持仓份数": f"{int(p.get('shares', 0)):,}",
+            "成本均价": f"{cur_sym}{float(p.get('avg_cost', 0.0)):.3f}",
+            "最新价": f"{cur_sym}{float(p.get('last_price', 0.0)):.3f}",
+            "当前市值": f"{cur_sym}{float(p.get('market_value', 0.0)):,.2f}",
+            "浮动盈亏": f"{cur_sym}{float(p.get('unrealized_pnl', 0.0)):+,.2f}",
+            "盈亏比例": f"{float(p.get('unrealized_pnl_pct', 0.0)):+.2%}",
+            "建仓日期": p.get("entry_date", "—"),
+        })
+    return pd.DataFrame(formatted)
+
+
+def _format_trades_df(df: pd.DataFrame) -> pd.DataFrame:
+    col_map = {
+        "signal_date": "信号日期",
+        "exec_date": "成交日期",
+        "side": "买卖方向",
+        "code": "代码",
+        "name": "名称",
+        "exec_price": "成交价",
+        "shares": "成交份数",
+        "gross_amount": "成交金额",
+        "fee": "手续费",
+        "target_weight": "目标仓位",
+        "reason": "交易原因",
+    }
+    ordered = [c for c in col_map if c in df.columns] + [c for c in df.columns if c not in col_map]
+    out = df[ordered].copy()
+    if "side" in out.columns:
+        out["side"] = out["side"].map(lambda x: "🟢 买入" if str(x).upper() == "BUY" else ("🔴 卖出" if str(x).upper() == "SELL" else str(x)))
+    if "target_weight" in out.columns:
+        out["target_weight"] = out["target_weight"].map(lambda x: f"{float(x):.1%}" if pd.notna(x) else "—")
+    return out.rename(columns=col_map)
+
+
+def render_holdings_checkup_panel(
+    scope_key: str,
+    sig: dict[str, Any],
+    cur_sym: str = "¥",
+    default_m5: bool = False,
+) -> None:
+    """Reusable 'My Real Holdings -> Sell / Buy / Hold?' advisor panel (local JSON persistence)."""
+    rows_key = f"uh_rows_{scope_key}"
+    cash_key = f"uh_cash_{scope_key}"
+    ver_key = f"uh_ver_{scope_key}"
+
+    if rows_key not in st.session_state:
+        saved = load_user_holdings(scope_key)
+        st.session_state[rows_key] = saved["holdings"]
+        st.session_state[cash_key] = float(saved["available_cash"])
+        st.session_state[ver_key] = 0
+
+    cand_list = sig.get("candidate_scores") or []
+    cand_codes = [str(c["code"]) for c in cand_list if c.get("code")]
+    rules = sig.get("market_rules") or {}
+    currency = str((sig.get("metadata") or {}).get("currency", "CNY"))
+    is_otc = (str(sig.get("track_id", "")) in ("fund_dca", "starter_alipay_1_5w")) or (int(rules.get("lot_size", 100)) == 1 and currency == "CNY")
+
+    st.markdown('<div class="section-title">🩺 我的真实持仓体检 · 今天该卖 / 该买 / 还是躺平？</div>', unsafe_allow_html=True)
+    st.caption(f"填入你**真实账户**里的持仓金额和买入日期（只保存在你本地电脑 `outputs/user_holdings/`，不会上传、不会自动下单）。参考快照日：`{sig.get('signal_date', '—')}`")
+
+    btn1, btn2, btn3 = st.columns([2.2, 1.8, 1.0])
+    with btn1:
+        if st.button("✨ 填入本方案示例持仓（点我快速体验）", key=f"btn_sample_{scope_key}", width="stretch"):
+            tw = {str(k): float(v) for k, v in (sig.get("target_weights") or {}).items() if float(v) > 1e-4}
+            sample_rows: list[dict[str, Any]] = []
+            tot_demo = 30000.0 if is_otc else 100000.0
+            sorted_tw = sorted(tw.items(), key=lambda kv: kv[1], reverse=True)
+            for idx_s, (code, wt) in enumerate(sorted_tw[:3]):
+                # Slightly overweight #1 and keep #2 within tolerance so user immediately sees Hold + Rebalance/Buy!
+                mult = 1.25 if idx_s == 0 else (0.95 if idx_s == 1 else 0.70)
+                sample_rows.append({"code": code, "value": round(tot_demo * wt * mult, -1), "buy_date": "2026-06-01"})
+            # Add one non-target candidate as a demo sell trigger if available
+            extra_c = next((c for c in cand_codes if c not in tw), None)
+            if extra_c:
+                sample_rows.append({"code": extra_c, "value": round(tot_demo * 0.12, -1), "buy_date": "2026-12-20" if is_otc else "2026-11-01"})
+            st.session_state[rows_key] = sample_rows
+            st.session_state[cash_key] = round(tot_demo * 0.10, -1)
+            st.session_state[ver_key] += 1
+            st.rerun()
+
+    saved_hint = st.empty()
+    with btn3:
+        if st.button("🧹 清空", key=f"btn_clear_{scope_key}", width="stretch"):
+            st.session_state[rows_key] = []
+            st.session_state[cash_key] = 0.0
+            st.session_state[ver_key] += 1
+            save_user_holdings(scope_key, [], 0.0)
+            st.rerun()
+
+    with st.container(border=True):
+        init_df = pd.DataFrame(st.session_state[rows_key] or [{"code": "", "value": 0.0, "buy_date": ""}])
+        edited_df = st.data_editor(
+            init_df,
+            key=f"uh_ed_{scope_key}_{st.session_state[ver_key]}",
+            num_rows="dynamic",
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "code": st.column_config.TextColumn("标的代码", help="如 510300.SH、007467.OF；也可以填池外的代码做清仓体检"),
+                "value": st.column_config.NumberColumn(f"当前持有金额 ({cur_sym})", min_value=0.0, step=1000.0, format="%.2f"),
+                "buy_date": st.column_config.TextColumn("买入日期(选填)", help="格式 YYYY-MM-DD，如 2026-10-01；用于检查 T+1 / 基金 7天1.5%罚费 / 30天锁定期 / A类1年赎回费"),
+            },
+        )
+        if cand_codes:
+            st.caption("本方案常用代码参考：" + "、".join(f"`{c}`" for c in cand_codes[:10]) + (" 等" if len(cand_codes) > 10 else ""))
+
+        ctrl_a, ctrl_b, ctrl_c = st.columns([2.0, 1.4, 1.4], vertical_alignment="center")
+        with ctrl_a:
+            avail_cash = st.number_input(
+                f"💵 账上闲置可用现金 ({cur_sym})",
+                min_value=0.0, max_value=10_000_000.0,
+                value=float(st.session_state[cash_key]),
+                step=1000.0,
+                key=f"uh_cash_in_{scope_key}_{st.session_state[ver_key]}",
+                help="还没买进基金/ETF、准备跟着本次方案一起调配的现金",
+            )
+        with ctrl_b:
+            drift_pct = st.slider("容忍偏差带 (%)", min_value=2, max_value=15, value=5, step=1, key=f"uh_drift_{scope_key}", help="实际占比和目标占比差不到这个比例时，建议躺平省手续费")
+        with ctrl_c:
+            m5_flag = st.toggle(
+                "已开通「免五」" if currency == "CNY" else "美股免最低费",
+                value=default_m5,
+                disabled=is_otc,
+                key=f"uh_m5_{scope_key}",
+            )
+
+    clean_rows = []
+    for _, r in edited_df.iterrows():
+        c_str = str(r.get("code") or "").strip().upper()
+        if not c_str or c_str == "NAN":
+            continue
+        try:
+            v_num = float(r.get("value") or 0.0)
+        except Exception:
+            v_num = 0.0
+        bd_str = str(r.get("buy_date") or "").strip()
+        if bd_str.upper() in ("NAN", "NONE"):
+            bd_str = ""
+        if v_num > 0:
+            clean_rows.append({"code": c_str, "value": round(v_num, 2), "buy_date": bd_str})
+
+    with btn2:
+        if st.button("💾 保存我的持仓到本地", key=f"btn_save_{scope_key}", type="primary", width="stretch"):
+            st.session_state[rows_key] = clean_rows
+            st.session_state[cash_key] = float(avail_cash)
+            save_user_holdings(scope_key, clean_rows, float(avail_cash))
+            saved_hint.success("✅ 已保存到本地，下次打开自动读取！")
+
+    plan = evaluate_holdings_action_plan(
+        sig,
+        clean_rows,
+        available_cash=float(avail_cash),
+        drift_threshold=drift_pct / 100.0,
+        m5_waived=bool(m5_flag),
+    )
+
+    render_callout(plan["overall_level"], plan["overall_title"], plan["overall_summary"])
+
+    if plan["overall_action"] != "EMPTY":
+        render_kpi_row([
+            {"label": "持仓+现金总资产", "value": f"{cur_sym}{plan['total_equity']:,.0f}", "sub": f"现金 {cur_sym}{plan['available_cash']:,.0f}", "tone": "info"},
+            {"label": "建议卖出总额", "value": f"{cur_sym}{plan['est_sell_total']:,.0f}", "sub": f"可执行 {plan['actionable_sell_count']} 项 · 暂缓 {plan['deferred_sell_count']} 项", "tone": "bad" if plan["actionable_sell_count"] > 0 else ("warn" if plan["deferred_sell_count"] > 0 else "neutral")},
+            {"label": "建议买入总额", "value": f"{cur_sym}{plan['est_buy_total']:,.0f}", "sub": f"可执行 {plan['actionable_buy_count']} 项", "tone": "good" if plan["actionable_buy_count"] > 0 else "neutral"},
+            {"label": "预估总手续费", "value": f"{cur_sym}{plan['est_total_fee']:,.2f}", "sub": f"另有 {plan['hold_count']} 项安心躺平", "tone": "neutral"},
+        ])
+
+        if plan["sells"]:
+            st.markdown('<div class="section-title">🔴 今天建议卖出 / 减仓（含锁定期与赎回费提醒）</div>', unsafe_allow_html=True)
+            sell_df = pd.DataFrame([{
+                "代码": x["code"],
+                "名称": x["name"],
+                "当前金额": f"{cur_sym}{x['cur_value']:,.0f}",
+                "当前占比": f"{x['cur_weight']:.1%}",
+                "目标占比": f"{x['target_weight']:.1%}",
+                "建议卖出": f"{cur_sym}{x['sell_amt']:,.0f}",
+                "预估手续费": f"{cur_sym}{x['est_fee']:.2f}",
+                "动作状态": x["action_status"],
+                "原因与提醒": x["reason"],
+            } for x in plan["sells"]])
+            render_clean_table(sell_df)
+
+        if plan["buys"]:
+            st.markdown('<div class="section-title">🟢 今天建议买入 / 加仓</div>', unsafe_allow_html=True)
+            buy_df = pd.DataFrame([{
+                "代码": x["code"],
+                "名称": x["name"],
+                "当前占比": f"{x['cur_weight']:.1%}",
+                "目标占比": f"{x['target_weight']:.1%}",
+                "建议买入": f"{cur_sym}{x['buy_amt']:,.0f}",
+                "参考份数": f"{x['buy_shares']:,}" if x["buy_shares"] > 0 else "按金额申购",
+                "预估手续费": f"{cur_sym}{x['est_fee']:.2f}",
+                "动作状态": x["action_status"],
+                "原因与提醒": x["reason"],
+            } for x in plan["buys"]])
+            render_clean_table(buy_df)
+
+        if plan["holds"]:
+            st.markdown('<div class="section-title">⚪ 继续拿着不动（安心躺平）</div>', unsafe_allow_html=True)
+            hold_df = pd.DataFrame([{
+                "代码": x["code"],
+                "名称": x["name"],
+                "当前金额": f"{cur_sym}{x['cur_value']:,.0f}",
+                "当前占比": f"{x['cur_weight']:.1%}",
+                "目标占比": f"{x['target_weight']:.1%}",
+                "动作状态": x["action_status"],
+                "原因与提醒": x["reason"],
+            } for x in plan["holds"]])
+            render_clean_table(hold_df)
+
+
+# ===== Cached Data Loading (avoids re-reading 45+ YAML/JSON/CSV files on every UI click) =====
 broker = PaperBroker(base_dir=PAPER_ACCOUNTS_DIR)
 notifier = NotificationManager(archive_dir=NOTIFICATIONS_DIR)
-tracks = discover_tracks(TRACKS_DIR)
 
 
-def load_latest_run(track_id: str) -> tuple[Path | None, dict | None]:
-    # Prefer actively deployed run_id (avoids UTC vs local-timezone sorting mismatch with Colab)
+def _find_latest_run_dir(track_id: str) -> Path | None:
     dep_path = MODELS_DIR / track_id / "deployed_ensemble.json"
     if dep_path.exists():
         try:
             rid = json.loads(dep_path.read_text(encoding="utf-8")).get("run_id")
             if rid:
                 d = RUNS_DIR / rid
-                mp = d / "run_meta.json"
-                if mp.exists():
-                    with open(mp, "r", encoding="utf-8") as f:
-                        return d, json.load(f)
+                if (d / "run_meta.json").exists():
+                    return d
         except Exception:
             pass
     if not RUNS_DIR.exists():
-        return None, None
-    matches = sorted([p for p in RUNS_DIR.iterdir() if p.is_dir() and f"_{track_id}_" in p.name], reverse=True)
-    for d in matches:
-        mp = d / "run_meta.json"
-        if mp.exists():
-            with open(mp, "r", encoding="utf-8") as f:
-                return d, json.load(f)
-    return None, None
-
-
-def load_latest_signal(track_id: str) -> dict | None:
-    p = SIGNALS_DIR / f"{track_id}_latest.json"
-    if not p.exists():
         return None
-    with open(p, "r", encoding="utf-8") as f:
-        return json.load(f)
+    for d in sorted([p for p in RUNS_DIR.iterdir() if p.is_dir() and f"_{track_id}_" in p.name], reverse=True):
+        if (d / "run_meta.json").exists():
+            return d
+    return None
 
 
-def _track_currency(track_id: str) -> str:
-    sig = load_latest_signal(track_id)
-    if sig and isinstance(sig.get("metadata"), dict) and sig["metadata"].get("currency"):
-        return str(sig["metadata"]["currency"])
-    cfg = tracks[track_id].load_config() if track_id in tracks else {}
-    return str((cfg.get("rules") or {}).get("currency", "CNY"))
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_dashboard_snapshot_bundle() -> tuple[
+    dict[str, str],
+    dict[str, str],
+    dict[str, dict[str, Any]],
+    dict[str, str],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    track_map = discover_tracks(TRACKS_DIR)
+    track_names: dict[str, str] = {}
+    track_currencies: dict[str, str] = {}
+    all_signals: dict[str, dict[str, Any]] = {}
+    all_run_dirs: dict[str, str] = {}
+    all_run_metas: dict[str, dict[str, Any]] = {}
+    all_metrics_summary: dict[str, dict[str, Any]] = {}
+    all_audits: dict[str, dict[str, Any]] = {}
+    all_test_metrics: dict[str, dict[str, Any]] = {}
+
+    for tid, entry in track_map.items():
+        track_names[tid] = entry.track_name
+        sig_path = SIGNALS_DIR / f"{tid}_latest.json"
+        if sig_path.exists():
+            sig = json.loads(sig_path.read_text(encoding="utf-8"))
+            all_signals[tid] = sig
+        else:
+            sig = None
+
+        if sig and isinstance(sig.get("metadata"), dict) and sig["metadata"].get("currency"):
+            track_currencies[tid] = str(sig["metadata"]["currency"])
+        else:
+            cfg = entry.load_config()
+            track_currencies[tid] = str((cfg.get("rules") or {}).get("currency", "CNY"))
+
+        rdir = _find_latest_run_dir(tid)
+        if rdir is None:
+            continue
+        all_run_dirs[tid] = str(rdir)
+        all_run_metas[tid] = json.loads((rdir / "run_meta.json").read_text(encoding="utf-8"))
+        ms_path = rdir / "metrics_summary.json"
+        if ms_path.exists():
+            ms = json.loads(ms_path.read_text(encoding="utf-8"))
+            all_metrics_summary[tid] = ms
+            if ms.get("test"):
+                all_test_metrics[tid] = ms["test"][0]
+        au_path = rdir / "audit_checks.json"
+        if au_path.exists():
+            all_audits[tid] = json.loads(au_path.read_text(encoding="utf-8"))
+
+    return (
+        track_names,
+        track_currencies,
+        all_signals,
+        all_run_dirs,
+        all_run_metas,
+        all_metrics_summary,
+        all_audits,
+        all_test_metrics,
+    )
 
 
-all_signals: dict[str, dict] = {}
-all_test_metrics: dict[str, dict] = {}
-for _tid in tracks:
-    _s = load_latest_signal(_tid)
-    if _s:
-        all_signals[_tid] = _s
-    _rdir, _ = load_latest_run(_tid)
-    if _rdir and (_rdir / "metrics_summary.json").exists():
-        _ms = json.loads((_rdir / "metrics_summary.json").read_text(encoding="utf-8"))
-        if _ms.get("test"):
-            all_test_metrics[_tid] = _ms["test"][0]
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_cb_status_cached(warn_dd: float, halt_dd: float) -> dict[str, Any]:
+    return evaluate_drawdown_circuit_breaker(
+        tracks=discover_tracks(TRACKS_DIR),
+        runs_dir=RUNS_DIR,
+        paper_dir=PAPER_ACCOUNTS_DIR,
+        warn_dd=warn_dd,
+        halt_dd=halt_dd,
+    )
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_track_run_artifacts(run_dir_str: str) -> tuple[pd.DataFrame | None, list[dict[str, Any]], pd.DataFrame | None, int]:
+    rdir = Path(run_dir_str)
+    nav_path = rdir / "daily_nav.csv"
+    nav_df = pd.read_csv(nav_path) if nav_path.exists() else None
+    fo_path = rdir / "ensemble_formulas.json"
+    formulas = json.loads(fo_path.read_text(encoding="utf-8")) if fo_path.exists() else []
+    tr_path = rdir / "trade_ledger.csv"
+    if tr_path.exists() and tr_path.stat().st_size > 10:
+        tdf = pd.read_csv(tr_path)
+        total_trades = len(tdf)
+        trades_tail = tdf.tail(200).copy()
+    else:
+        total_trades = 0
+        trades_tail = None
+    return nav_df, formulas, trades_tail, total_trades
+
+
+(
+    track_names,
+    track_currencies,
+    all_signals,
+    all_run_dirs,
+    all_run_metas,
+    all_metrics_summary,
+    all_audits,
+    all_test_metrics,
+) = _load_dashboard_snapshot_bundle()
 
 
 # ===== Sidebar Navigation & Global Glossary Modal Button =====
@@ -501,35 +1039,38 @@ halt_dd_pct = st.sidebar.slider("🔴 红灯熔断回撤 (%)", min_value=6, max_
 if halt_dd_pct <= warn_dd_pct:
     halt_dd_pct = warn_dd_pct + 3
 
-cb_status = evaluate_drawdown_circuit_breaker(
-    tracks=tracks,
-    runs_dir=RUNS_DIR,
-    paper_dir=PAPER_ACCOUNTS_DIR,
-    warn_dd=warn_dd_pct / 100.0,
-    halt_dd=halt_dd_pct / 100.0,
-)
+cb_status = _load_cb_status_cached(warn_dd_pct / 100.0, halt_dd_pct / 100.0)
 cb_by_track = {item["track_id"]: item for item in cb_status["items"]}
 
+sorted_track_ids = sorted(track_names.keys(), key=lambda tid: track_sort_key(track_names[tid], tid))
+
 st.sidebar.markdown("---")
-options = ["新手极简起步", "多专线总览", "大白话金融词典"] + list(tracks.keys())
+options = ["多专线总览"] + sorted_track_ids
 label_map = {
-    "新手极简起步": "🧭 新手极简起步（推荐先看）",
     "多专线总览": "🌐 9 大专线体检总览",
-    "大白话金融词典": "📖 大白话金融词典（全览）",
 }
-for _k, _v in tracks.items():
+for _k in sorted_track_ids:
     _dot = "🟢"
     if _k in cb_by_track:
         _st = cb_by_track[_k]["status"]
         _dot = "🔴" if _st == "RED_HALT" else ("🟡" if _st == "YELLOW_WARN" else "🟢")
-    label_map[_k] = f"{_dot} {_v.track_name}"
+    label_map[_k] = f"{_dot} {track_names[_k]}"
 
-selected = st.sidebar.selectbox("切换页面 / 查看单条专线", options, format_func=lambda x: label_map.get(x, x))
+selected = st.sidebar.selectbox(
+    "切换页面 / 查看单条专线",
+    options,
+    index=None,
+    placeholder="当前：自适应推荐首页（点此切换）",
+    format_func=lambda x: label_map.get(x, x),
+    help="每次打开或刷新浏览器默认回到「自适应推荐首页」；这里按「总览 → 方案1A~5B」排列。",
+)
+st.sidebar.caption("💡 刷新页面可随时回到「自适应推荐首页」")
 
 st.sidebar.markdown("---")
 ext_chs = notifier.configured_external_channels()
 st.sidebar.caption(f"📨 推送状态：{'已接 ' + ', '.join(ext_chs) if ext_chs else '本地归档预览（未接外部推送）'}")
 if st.sidebar.button("🔄 重新读取本地最新数据", width="stretch"):
+    st.cache_data.clear()
     st.rerun()
 
 
@@ -548,199 +1089,314 @@ def _render_alerts(alerts: list[dict[str, str]]) -> None:
 
 
 # ==============================================================================
-# VIEW 1: BEGINNER MINIMALIST STARTER PORTFOLIOS
+# DEFAULT LANDING VIEW: ADAPTIVE MULTI-TRACK PORTFOLIO RECOMMENDER (not in dropdown)
 # ==============================================================================
-if selected == "新手极简起步":
+if selected is None:
     render_hero(
-        "🧭 零基础个人理财首页 · 离线可溯源验证版",
-        "不懂金融和代码？看这一页就够了",
-        "不需要同时管 9 条复杂策略！按你手头的实际资金和有没有股票账户，在下面二选一，每周或每月花 5 分钟对照清单即可。遇到任何不懂的金融名词，点旁边的「❓」气泡就能秒看大白话解释。",
+        "🧭 多专线自适应推荐首页 · 离线可溯源验证版",
+        "不设死方案一 / 方案二，填本金自动综合配比",
+        "只需输入你准备投入的真实金额、账户类型和风险偏好，系统会自动从全部 9 条专线中筛掉门控未过或红灯熔断的专线，再融合绿灯专线生成唯一一份合并操作清单。",
     )
 
     st.markdown(
         """
         <div class="step-grid">
           <div class="step-card">
-            <div class="step-title">第 1 步 · 选你的资金档位</div>
-            <div class="step-desc">1–5 万只用支付宝选左边；5–20 万有股票账户选右边。</div>
+            <div class="step-title">第 1 步 · 填本金 & 选账户</div>
+            <div class="step-desc">点快捷档位或直接输入 ¥1,000 ~ ¥500 万，选股票账户还是仅支付宝。</div>
           </div>
           <div class="step-card">
-            <div class="step-title">第 2 步 · 填本金 & 点问号查词</div>
-            <div class="step-desc">输入你的真实预算，系统自动算清买几手、花多少手续费；不懂的词点 ❓ 秒懂。</div>
+            <div class="step-title">第 2 步 · 自动筛选与动态配比</div>
+            <div class="step-desc">系统按资金规模、风险偏好、夏普/回撤及熔断状态自动分配多条绿灯专线。</div>
           </div>
           <div class="step-card">
-            <div class="step-title">第 3 步 · 先观察再小额起步</div>
-            <div class="step-desc">本工具绝不自动动你的钱，先用模拟盘或零钱观察 1~2 个月，踏实了再跟。</div>
+            <div class="step-title">第 3 步 · 一张清单执行 + 持仓体检</div>
+            <div class="step-desc">自动合并重复 ETF 并标注来源专线；切到「持仓体检」就能看该买、该卖还是躺平。</div>
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    cb_col1, cb_col2 = st.columns([4, 1.5], vertical_alignment="center")
-    with cb_col1:
-        _render_circuit_breaker_banner()
-    with cb_col2:
-        render_inline_glossary_popover(
-            "❓ 啥是回撤与熔断？",
-            ["max_dd", "circuit_breaker", "deploy_gate"],
-            intro="看懂顶部的绿灯/黄灯/红灯代表什么：",
-        )
+    _render_circuit_breaker_banner()
 
-    tab_alipay, tab_stock = st.tabs([
-        "📱 方案一：1–5 万 · 仅支付宝（全 C 类零申购费）",
-        "🏦 方案二：5–20 万 · 普通股票账户（70%全天候 + 30%大类轮动）",
+    # === Unified Adaptive Controls ===
+    _CAP_PRESETS: dict[str, int] = {
+        "1万": 10_000,
+        "3万": 30_000,
+        "5万": 50_000,
+        "10万": 100_000,
+        "30万": 300_000,
+        "100万": 1_000_000,
+    }
+    _RISK_OPTIONS: dict[str, str] = {
+        "conservative": "🛡️ 稳健保守",
+        "balanced": "⚖️ 均衡推荐",
+        "aggressive": "🚀 积极进取",
+    }
+
+    if "adap_cap_val" not in st.session_state:
+        st.session_state["adap_cap_val"] = 50_000
+        st.session_state["adap_cap_ver"] = 0
+        st.session_state["adap_sub_ver"] = 0
+        st.session_state["adap_last_sub_def"] = True
+        st.session_state["adap_c_ver"] = 0
+        st.session_state["adap_last_c_def"] = False
+
+    with st.container(border=True):
+        top_ctrl1, top_ctrl2 = st.columns([2.1, 1.9], vertical_alignment="center")
+        with top_ctrl1:
+            cur_cap = int(st.session_state["adap_cap_val"])
+            preset_default = next((k for k, v in _CAP_PRESETS.items() if v == cur_cap), None)
+            picked_pill = st.pills(
+                "⚡ 快捷资产档位（点一下快速切换）",
+                list(_CAP_PRESETS.keys()),
+                default=preset_default,
+                key=f"adap_cap_pill_{st.session_state['adap_cap_ver']}",
+            )
+            if picked_pill is not None and _CAP_PRESETS[picked_pill] != cur_cap:
+                st.session_state["adap_cap_val"] = _CAP_PRESETS[picked_pill]
+                st.session_state["adap_cap_ver"] += 1
+                st.rerun()
+
+            typed_cap = st.number_input(
+                "💰 输入你的真实计划投入总额（元）",
+                min_value=1_000,
+                max_value=5_000_000,
+                value=cur_cap,
+                step=5_000 if cur_cap < 100_000 else 10_000,
+                key=f"adap_cap_num_{st.session_state['adap_cap_ver']}",
+                help="支持 ¥1,000 ~ ¥5,000,000 任意金额；系统会随金额平滑调整各专线权重与低单价替代建议。",
+            )
+            if int(typed_cap) != cur_cap:
+                st.session_state["adap_cap_val"] = int(typed_cap)
+                st.session_state["adap_cap_ver"] += 1
+                st.rerun()
+
+        with top_ctrl2:
+            ch_label = st.radio(
+                "🏦 你用什么账户买？",
+                ["stock_cn", "alipay_only"],
+                format_func=lambda k: "🏦 股票 / ETF 账户（多专线自适应）" if k == "stock_cn" else "📱 仅支付宝 / 场外基金（1元起投）",
+                horizontal=False,
+                key="adap_channel",
+            )
+            risk_key = st.radio(
+                "🎚️ 你的风险承受偏好",
+                list(_RISK_OPTIONS.keys()),
+                format_func=lambda k: _RISK_OPTIONS[k],
+                index=1,
+                horizontal=True,
+                key="adap_risk",
+            )
+
+        # Smart toggle defaults that auto-refresh only when capital crosses key thresholds
+        eff_sub_def = cur_cap < 300_000
+        if eff_sub_def != st.session_state["adap_last_sub_def"]:
+            st.session_state["adap_last_sub_def"] = eff_sub_def
+            st.session_state["adap_sub_ver"] += 1
+
+        eff_c_def = (ch_label == "alipay_only") and (cur_cap < 50_000)
+        if eff_c_def != st.session_state["adap_last_c_def"]:
+            st.session_state["adap_last_c_def"] = eff_c_def
+            st.session_state["adap_c_ver"] += 1
+
+        if ch_label == "stock_cn":
+            tg1, tg2, tg3 = st.columns([1.4, 2.0, 1.8], vertical_alignment="center")
+            with tg1:
+                m5_flag = st.toggle(
+                    "券商已开通「免五」",
+                    value=False,
+                    key="adap_m5",
+                    help="【免五】指免除每笔最低 5 元佣金起步价；不确定就保持关闭，按最保守情况测算。",
+                )
+            with tg2:
+                sub_flag = st.toggle(
+                    "高价债/货基 ETF 用低单价替代（<30万默认开）",
+                    value=eff_sub_def,
+                    key=f"adap_sub_{st.session_state['adap_sub_ver']}",
+                    help="511260/511880 单手超 1 万元，小资金容易剩碎钱；打开后自动换成 1 元起购的等价场外 C 类债基 / 现金宝。",
+                )
+            with tg3:
+                usd_flag = st.toggle(
+                    "含海外美元账户（方案5A）",
+                    value=False,
+                    key="adap_usd",
+                    help="仅当你已开通美元/港币跨境券商账户时打开；默认仅纳入人民币境内可买绿灯专线。",
+                )
+            c_flag = False
+        else:
+            tg1, tg2 = st.columns([2.2, 2.8], vertical_alignment="center")
+            with tg1:
+                c_flag = st.toggle(
+                    "优先全 C 类零申购费（<5万默认开）",
+                    value=eff_c_def,
+                    key=f"adap_c_{st.session_state['adap_c_ver']}",
+                    help="将 A 类份额自动映射为同标的 C 类份额（0 申购费、满 30 天 0 赎回费）；打算拿满 1 年以上可关掉省管理费。",
+                )
+            with tg2:
+                st.caption("💡 仅支付宝模式下无「免五」和「100份整手」限制，全程 1 元起投、资金利用率 100%。")
+            m5_flag = True
+            sub_flag = False
+            usd_flag = False
+
+    adaptive = build_adaptive_portfolio(
+        signals_by_track=all_signals,
+        metrics_by_track=all_test_metrics,
+        cb_by_track=cb_by_track,
+        capital=float(cur_cap),
+        channel=str(ch_label),
+        risk_profile=str(risk_key),
+        m5_waived=bool(m5_flag),
+        use_low_price_sub=bool(sub_flag) if ch_label == "stock_cn" else None,
+        prefer_c_class=bool(c_flag) if ch_label == "alipay_only" else None,
+        include_overseas_usd=bool(usd_flag),
+    )
+
+    tab_rec, tab_check = st.tabs([
+        "🧭 自适应智能推荐清单",
+        "🩺 我的持仓体检（买/卖/躺平）",
     ])
 
-    with tab_alipay:
-        top_a1, top_a2 = st.columns([3.5, 1.8], vertical_alignment="center")
-        with top_a1:
-            st.markdown('<div class="section-title">📱 不用开股票账户 · 支付宝全 C 类极简股债金定投</div>', unsafe_allow_html=True)
-        with top_a2:
-            render_inline_glossary_popover(
-                "❓ 啥是 C 类基金 / 定投倍数？",
-                ["fund_c_vs_a", "dca_multiplier", "t_plus"],
-                intro="搞懂支付宝买基金最容易踩坑的 3 个概念：",
-            )
-
-        c_in1, c_in2 = st.columns([2, 3], vertical_alignment="center")
-        with c_in1:
-            cap_alipay = st.number_input(
-                "💰 输入你的支付宝计划投入本金（元）",
-                min_value=5000, max_value=100000, value=30000, step=5000,
-                key="cap_alipay",
-                help="按你准备长期用来理财、至少 1 年不急用的闲钱填写",
-            )
-        starters_1 = build_starter_portfolios(all_signals, all_test_metrics, capital_alipay=float(cap_alipay))
-        t1 = starters_1["alipay_1_5w"]
-        with c_in2:
-            render_callout(
-                "info",
-                f"适用人群：{t1['audience']}",
-                f"最新信号快照日期：{t1['signal_date']} ｜ 全程 1 元起投，没有股票账户的「100份整手」和「5元最低佣金」烦恼！",
-            )
-
-        render_kpi_row([
-            {"label": "计划总本金", "value": f"¥{t1['capital']:,.0f}", "sub": "闲钱分批配置", "tone": "info"},
-            {"label": "买入申购费", "value": "¥0.00", "sub": "全 C 类零申购费", "tone": "good"},
-            {"label": "每月基准定投参考", "value": f"¥{t1['monthly_base_dca']:,.0f}", "sub": "跌多买多 · 涨多买少", "tone": "info"},
-            {"label": "打理耗时", "value": "5 分钟/月", "sub": "发薪日 14:30 前操作", "tone": "neutral"},
-        ])
-
-        st.markdown('<div class="section-title">📋 一键照抄清单（全 C 类零申购费股债金平衡）</div>', unsafe_allow_html=True)
-        st.dataframe(_format_alipay_df(t1["orders"]), width="stretch", hide_index=True)
-
-        col_chart, col_rules = st.columns([1.05, 1])
-        with col_chart:
-            df_t1_raw = pd.DataFrame(t1["orders"])
-            fig_p1 = px.pie(
-                df_t1_raw, names="角色定位", values="目标配比", hole=0.45,
-                title="1–5万支付宝极简资产比例",
-                color_discrete_sequence=["#2563eb", "#0f766e", "#d97706", "#7c3aed"],
-            )
-            fig_p1.update_traces(textinfo="label+percent", textposition="outside")
-            st.plotly_chart(style_plotly(fig_p1, height=340), width="stretch")
-        with col_rules:
-            st.markdown('<div class="section-title">✅ 小白必须遵守的 4 条简单纪律</div>', unsafe_allow_html=True)
-            for bullet in t1["rules_checklist"]:
-                st.markdown(f"- {bullet}")
-
-    with tab_stock:
-        top_s1, top_s2 = st.columns([3.2, 2.1], vertical_alignment="center")
-        with top_s1:
-            st.markdown('<div class="section-title">🏦 普通股票账户 · 70%全天候 + 30%全球大类合并清单</div>', unsafe_allow_html=True)
-        with top_s2:
-            render_inline_glossary_popover(
-                "❓ 啥是「免五」「整手」「低单价替代」？",
-                ["m5", "lot_size", "leftover_cash", "low_price_sub", "all_weather", "qdii_premium"],
-                intro="点击下面每个词条，10 秒彻底搞懂股票账户买 ETF 的门道：",
-            )
-
-        with st.container(border=True):
-            ctrl1, ctrl2, ctrl3 = st.columns([2, 1.3, 1.7], vertical_alignment="center")
-            with ctrl1:
-                cap_stock = st.number_input(
-                    "💰 你的股票账户实际本金（元）",
-                    min_value=20000, max_value=500000, value=100000, step=10000,
-                    key="cap_stock",
-                    help="输入你准备用来跑这套极简 ETF 组合的实际本金",
-                )
-            with ctrl2:
-                m5_stock = st.toggle(
-                    "券商已开通「免五」",
-                    value=False, key="m5_stock",
-                    help="【免五】指取消“单笔交易最低收 5 元佣金”的起步价。不清楚自己有没有免五？默认先关着，按最保守的最低 5 元来算！",
-                )
-            with ctrl3:
-                sub_stock = st.toggle(
-                    "高价债/货基ETF用低单价替代",
-                    value=True, key="sub_stock",
-                    help="十年国债ETF(511260)买1手(100份)要¥1.35万、银华日利(511880)买1手要¥1.01万，小资金容易浪费碎钱；打开后自动换成1元起购的场外C类债基和现金宝！",
-                )
-
-        starters_2 = build_starter_portfolios(
-            all_signals, all_test_metrics,
-            capital_stock=float(cap_stock), m5_waived=bool(m5_stock), use_low_price_sub=bool(sub_stock),
+    with tab_rec:
+        st.markdown(
+            f'<div class="section-title">🎯 ¥{adaptive["capital"]:,.0f} 动态多专线综合方案（{_esc(_RISK_OPTIONS[adaptive["risk_profile"]])}）</div>',
+            unsafe_allow_html=True,
         )
-        t2 = starters_2["stock_5_20w"]
-        plan2 = t2["plan"]
-        cmp2 = t2["compare_raw_vs_sub"]
 
-        if t2["qdii_alerts"]:
-            _render_alerts(t2["qdii_alerts"][:1])
+        if adaptive["alerts"]:
+            _render_alerts(adaptive["alerts"][:2])
 
+        plan_a = adaptive["plan"]
+        sel_tracks = adaptive["selected_tracks"]
+        mix_desc = " + ".join(f"{x['short_tag']} {x['weight']:.0%}" for x in sel_tracks) if sel_tracks else "暂无入选专线"
         render_callout(
-            plan2["verdict_level"],
-            f"核心配比：{t2['weights_split']}（信号日：{t2['signal_date']}）",
-            plan2["verdict_text"],
+            plan_a["verdict_level"],
+            f"本次自动配比：{mix_desc}（信号快照日：{adaptive['signal_date']}）",
+            plan_a["verdict_text"],
         )
 
-        util_tone = "good" if plan2["cash_utilization"] >= 0.90 else ("warn" if plan2["cash_utilization"] >= 0.78 else "bad")
-        m5_tone = "good" if plan2["extra_m5_drag_pct"] <= 0.003 else ("warn" if plan2["extra_m5_drag_pct"] <= 0.012 else "bad")
+        util_tone = "good" if plan_a["cash_utilization"] >= 0.90 else ("warn" if plan_a["cash_utilization"] >= 0.78 else "bad")
+        if ch_label == "alipay_only":
+            fee_kpi = {
+                "label": "本次买入申购费",
+                "value": f"¥{plan_a['single_rebal_fee']:.2f}",
+                "sub": "全 C 类零申购费" if adaptive["prefer_c_class"] else "A/C 混合长拿底仓",
+                "tone": "good" if plan_a["single_rebal_fee"] <= 0.01 else "info",
+            }
+        else:
+            m5_tone = "good" if plan_a["extra_m5_drag_pct"] <= 0.003 else ("warn" if plan_a["extra_m5_drag_pct"] <= 0.012 else "bad")
+            fee_kpi = {
+                "label": "本次建仓佣金",
+                "value": f"¥{plan_a['single_rebal_fee']:.2f}",
+                "sub": "已享免五低费" if m5_flag else f"含5元起步多花 ¥{plan_a['single_m5_extra']:.2f}",
+                "tone": "good" if m5_flag else m5_tone,
+            }
+
         render_kpi_row([
+            {
+                "label": "自动入选专线",
+                "value": f"{len(sel_tracks)} 条",
+                "sub": f"已拦截 {len(adaptive['excluded_tracks'])} 条不适用/未过审",
+                "tone": "info" if sel_tracks else "bad",
+            },
             {
                 "label": "真实资金利用率",
-                "value": f"{plan2['cash_utilization']:.1%}",
-                "sub": f"碎股余钱 ¥{plan2['cash_leftover']:,.0f}",
+                "value": f"{plan_a['cash_utilization']:.1%}",
+                "sub": f"碎股余钱 ¥{plan_a['cash_leftover']:,.0f}",
                 "tone": util_tone,
             },
-            {
-                "label": "本次建仓佣金",
-                "value": f"¥{plan2['single_rebal_fee']:.2f}",
-                "sub": "已享免五低费" if m5_stock else f"含5元起步多花 ¥{plan2['single_m5_extra']:.2f}",
-                "tone": "good" if m5_stock else m5_tone,
-            },
-            {
-                "label": "估算全年总手续费",
-                "value": f"¥{plan2['est_total_fee_yr']:,.0f}/年",
-                "sub": f"额外5元磨损 {plan2['extra_m5_drag_pct']:.2%}",
-                "tone": m5_tone,
-            },
+            fee_kpi,
             {
                 "label": "理论盲测混合年化",
-                "value": f"{plan2['backtest_ann_return']:+.2%}",
-                "sub": f"混合夏普 ~{plan2['backtest_sharpe']:.2f}",
+                "value": f"{plan_a['backtest_ann_return']:+.2%}",
+                "sub": f"混合夏普 ~{plan_a['backtest_sharpe']:.2f}",
                 "tone": "info",
             },
             {
-                "label": "扣除磨损后估算年化",
-                "value": f"{plan2['est_real_ann_return']:+.2%}",
-                "sub": "结合你实际本金测算",
-                "tone": "good" if plan2["est_real_ann_return"] > 0.05 else "warn",
+                "label": "扣除磨损估算年化",
+                "value": f"{plan_a['est_real_ann_return']:+.2%}",
+                "sub": f"年总费 ~¥{plan_a['est_total_fee_yr']:,.0f}/年",
+                "tone": "good" if plan_a["est_real_ann_return"] > 0.05 else "warn",
             },
         ])
 
-        st.caption(
-            f"💡 **省钱对比（为什么推荐打开低单价替代）**：纯买场内高价 ETF 资金利用率只有 **{cmp2['raw_etf_utilization']:.1%}**（闲置碎钱 ¥{cmp2['raw_etf_leftover']:,.0f}）；"
-            f"打开「低单价替代」后直接拉升到 **{cmp2['sub_utilization']:.1%}**（仅余 ¥{cmp2['sub_leftover']:,.0f}）。"
-        )
+        cmp_a = adaptive["compare_raw_vs_sub"]
+        if cmp_a:
+            st.caption(
+                f"💡 **省钱对比（低单价替代效果）**：纯买场内高价 ETF 资金利用率 **{cmp_a['raw_etf_utilization']:.1%}**"
+                f"（闲置碎钱 ¥{cmp_a['raw_etf_leftover']:,.0f}）；打开「低单价替代」后提升到 **{cmp_a['sub_utilization']:.1%}**"
+                f"（仅余 ¥{cmp_a['sub_leftover']:,.0f}）。"
+            )
 
-        st.markdown('<div class="section-title">📋 每周 5 分钟 · 合并后的唯一操作清单（已自动合并重复 ETF）</div>', unsafe_allow_html=True)
-        st.dataframe(_format_order_df(plan2["orders"], currency="CNY"), width="stretch", hide_index=True)
+        if sel_tracks:
+            col_pie, col_sel = st.columns([0.85, 1.55])
+            with col_pie:
+                df_mix = pd.DataFrame([
+                    {"专线": f"{x['short_tag']}", "配比": x["weight"]}
+                    for x in sel_tracks
+                ])
+                fig_mix = px.pie(
+                    df_mix,
+                    names="专线",
+                    values="配比",
+                    hole=0.46,
+                    title="动态多专线资金配比",
+                    color_discrete_sequence=["#2563eb", "#0f766e", "#d97706", "#7c3aed", "#ec4899"],
+                )
+                fig_mix.update_traces(
+                    textinfo="percent",
+                    textposition="inside",
+                    textfont=dict(size=13, color="#ffffff"),
+                    hovertemplate="<b>%{label}</b><br>配比：%{percent}<extra></extra>",
+                )
+                fig_mix = style_plotly(fig_mix, height=340, bottom_margin=82)
+                fig_mix.update_layout(legend=dict(orientation="h", yanchor="top", y=-0.06, xanchor="center", x=0.5, font=dict(size=12)))
+                st.plotly_chart(fig_mix, width="stretch")
 
-        st.markdown('<div class="section-title">✅ 5–20 万账户极简纪律</div>', unsafe_allow_html=True)
-        for bullet in t2["rules_checklist"]:
+            with col_sel:
+                st.markdown('<div class="section-title">🎯 本次自动入选的专线与配比</div>', unsafe_allow_html=True)
+                sel_df = pd.DataFrame([{
+                    "专线": x["track_name"],
+                    "自适应配比": f"{x['weight']:.1%}",
+                    "盲测夏普": f"{x['sharpe']:.2f}",
+                    "最大回撤": f"{x['max_dd']:.2%}",
+                    "熔断状态": x["cb_note"],
+                    "组合角色": x["role_note"],
+                } for x in sel_tracks])
+                render_clean_table(sel_df)
+
+        if adaptive["excluded_tracks"]:
+            with st.expander(f"🔍 为什么没选另外 {len(adaptive['excluded_tracks'])} 条专线？（点击展开看透明原因）", expanded=False):
+                exc_df = pd.DataFrame([{
+                    "专线": x["track_name"],
+                    "未入选原因": x["reason"],
+                } for x in adaptive["excluded_tracks"]])
+                render_clean_table(exc_df)
+
+        if plan_a["orders"]:
+            st.markdown('<div class="section-title">📋 合并后的唯一操作清单（已自动合并重复标的并标注来源专线）</div>', unsafe_allow_html=True)
+            render_clean_table(_format_order_df(plan_a["orders"], currency="CNY", show_source=True))
+
+        if adaptive["alipay_dca_rows"]:
+            with st.expander(f"📅 查看每月定投参考金额（基准 ¥{adaptive['monthly_base_dca']:,.0f}/月，含估值分位与倍数）", expanded=True):
+                render_clean_table(_format_alipay_df(adaptive["alipay_dca_rows"]))
+
+        st.markdown('<div class="section-title">✅ 小白必须遵守的极简执行纪律</div>', unsafe_allow_html=True)
+        for bullet in adaptive["guidance_bullets"]:
             st.markdown(f"- {bullet}")
+
+    with tab_check:
+        st.caption(
+            f"当前体检基准已自动同步上方选项：**{'仅支付宝' if ch_label == 'alipay_only' else '股票/ETF账户'} · "
+            f"{_RISK_OPTIONS[adaptive['risk_profile']]} · ¥{adaptive['capital']:,.0f}**"
+        )
+        render_holdings_checkup_panel(
+            f"adaptive_{ch_label}_{risk_key}",
+            adaptive["adaptive_sig"],
+            cur_sym="¥",
+            default_m5=bool(m5_flag),
+        )
 
     with st.expander("⚠️ 新手必看三大保命红线（点击展开）", expanded=False):
         st.markdown(
@@ -753,34 +1409,7 @@ if selected == "新手极简起步":
 
 
 # ==============================================================================
-# VIEW 2: FULL GLOSSARY PAGE
-# ==============================================================================
-elif selected == "大白话金融词典":
-    render_hero(
-        f"📖 零基础必备 · 共收录 {len(GLOSSARY_TERMS)} 个高频词条",
-        "大白话金融与量化名词词典",
-        "所有你在大屏里看到的陌生金融术语（免五、整手、夏普比率、最大回撤、QDII溢价、C类基金、强赎……），这里全部用生活里的日常例子讲明白。",
-    )
-    q_col, cat_col = st.columns([2.2, 2.8], vertical_alignment="bottom")
-    with q_col:
-        q_page = st.text_input("🔍 输入关键词快速查找", placeholder="例如：免五、整手、夏普、QDII、回撤、C类 ...", key="page_gloss_q")
-    with cat_col:
-        cat_page = st.pills("按主题分类浏览", ["全部", *GLOSSARY_CATEGORIES], default="全部", key="page_gloss_cat")
-
-    hits = search_glossary(q_page, category=cat_page or "全部")
-    st.caption(f"当前展示 **{len(hits)}** / {len(GLOSSARY_TERMS)} 个词条")
-    if not hits:
-        st.info("未找到匹配词条，试试换一个更短的词（比如「手」「费」「回撤」「基金」）。")
-    else:
-        left_c, right_c = st.columns(2)
-        for idx, item in enumerate(hits):
-            target = left_c if idx % 2 == 0 else right_c
-            with target:
-                st.markdown(_render_glossary_card_html(item), unsafe_allow_html=True)
-
-
-# ==============================================================================
-# VIEW 3: OVERVIEW OF ALL 9 SPECIALIST TRACKS
+# VIEW 2: OVERVIEW OF ALL 9 SPECIALIST TRACKS
 # ==============================================================================
 elif selected == "多专线总览":
     render_hero(
@@ -789,20 +1418,12 @@ elif selected == "多专线总览":
         "每条理财赛道完全独立训练与记账，绝不互相妥协。所有收益均已扣除真实手续费与滑点，并强制和“不用 AI 的最简单傻瓜基线”同场对比。",
     )
 
-    ov_c1, ov_c2 = st.columns([4, 1.8], vertical_alignment="center")
-    with ov_c1:
-        _render_circuit_breaker_banner()
-    with ov_c2:
-        render_inline_glossary_popover(
-            "❓ 看不懂表里的指标？点我秒查",
-            ["blind_test", "sharpe", "max_dd", "baseline", "seed_stability", "circuit_breaker"],
-            intro="看懂下面这张成绩单只需了解这 6 个词：",
-        )
+    _render_circuit_breaker_banner()
 
     accounts = broker.list_accounts()
     if accounts:
-        cny_accts = [a for a in accounts if _track_currency(a.track_id) == "CNY"]
-        usd_accts = [a for a in accounts if _track_currency(a.track_id) == "USD"]
+        cny_accts = [a for a in accounts if track_currencies.get(a.track_id, "CNY") == "CNY"]
+        usd_accts = [a for a in accounts if track_currencies.get(a.track_id, "CNY") == "USD"]
         cny_eq = sum(a.total_equity for a in cny_accts)
         cny_init = sum(a.initial_capital for a in cny_accts)
         usd_eq = sum(a.total_equity for a in usd_accts)
@@ -810,27 +1431,25 @@ elif selected == "多专线总览":
         cny_ret = (cny_eq / cny_init - 1) if cny_init else 0.0
         usd_ret = (usd_eq / usd_init - 1) if usd_init else 0.0
         render_kpi_row([
-            {"label": "独立理财专线", "value": f"{len(tracks)} 条", "sub": "互不干扰 · 独立精训", "tone": "info"},
+            {"label": "独立理财专线", "value": f"{len(track_names)} 条", "sub": "互不干扰 · 独立精训", "tone": "info"},
             {"label": "人民币模拟盘总资产", "value": f"¥{cny_eq:,.0f}", "sub": f"累计 {cny_ret:+.2%}", "tone": "good" if cny_ret >= 0 else "bad"},
             {"label": "美元模拟盘总资产", "value": f"${usd_eq:,.0f}", "sub": f"累计 {usd_ret:+.2%}", "tone": "good" if usd_ret >= 0 else "bad"},
             {"label": "外部推送状态", "value": f"{len(ext_chs)} 个渠道", "sub": "离线模拟归档中" if not ext_chs else ", ".join(ext_chs), "tone": "neutral"},
         ])
 
     rows = []
-    for tid, entry in tracks.items():
-        rdir, meta = load_latest_run(tid)
+    for tid in sorted_track_ids:
+        meta = all_run_metas.get(tid)
         sig = all_signals.get(tid)
-        cur = _track_currency(tid)
+        ms = all_metrics_summary.get(tid) or {}
+        ac = all_audits.get(tid) or {}
         test_m, base_m = {}, {}
         gate_lbl, seed_stat_str = "—", "—"
-        if rdir and (rdir / "metrics_summary.json").exists():
-            ms = json.loads((rdir / "metrics_summary.json").read_text(encoding="utf-8"))
-            if ms.get("test"):
-                test_m = ms["test"][0]
-                if len(ms["test"]) > 1:
-                    base_m = max(ms["test"][1:], key=lambda x: float(x.get("sharpe", -999.0)))
-        if rdir and (rdir / "audit_checks.json").exists():
-            ac = json.loads((rdir / "audit_checks.json").read_text(encoding="utf-8"))
+        if ms.get("test"):
+            test_m = ms["test"][0]
+            if len(ms["test"]) > 1:
+                base_m = max(ms["test"][1:], key=lambda x: float(x.get("sharpe", -999.0)))
+        if ac:
             gate_lbl = (ac.get("deployment_gate") or {}).get("label", "—")
             sr = ac.get("seed_stability") or []
             if sr:
@@ -841,7 +1460,7 @@ elif selected == "多专线总览":
         excess = (test_m.get("ann_return", 0.0) - base_m.get("ann_return", 0.0)) if (test_m and base_m) else None
         cb_item = cb_by_track.get(tid)
         rows.append({
-            "专线名称": entry.track_name,
+            "专线名称": track_names[tid],
             "部署评级": gate_lbl,
             "回撤熔断": cb_item["badge"] if cb_item else "—",
             "当前回撤": f"{cb_item['current_dd']:.2%}" if cb_item else "—",
@@ -856,7 +1475,7 @@ elif selected == "多专线总览":
         })
 
     st.markdown('<div class="section-title">📊 9 条专线真实盲测成绩单（2024–至今 · 样本外）</div>', unsafe_allow_html=True)
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    render_clean_table(pd.DataFrame(rows))
 
     with st.expander("🛡️ 展开查看 9 条专线回撤熔断明细表", expanded=(cb_status["overall_status"] != "NORMAL")):
         if cb_status["items"]:
@@ -869,7 +1488,7 @@ elif selected == "多专线总览":
                 "预警/熔断线": f"{x['warn_threshold']:.0%} / {x['halt_threshold']:.0%}",
                 "建议动作": x["action"],
             } for x in cb_status["items"]])
-            st.dataframe(cb_df, width="stretch", hide_index=True)
+            render_clean_table(cb_df)
 
     with st.expander("📨 查看最新统一中文日报全文", expanded=False):
         brief_path = NOTIFICATIONS_DIR / "latest_brief.md"
@@ -884,10 +1503,10 @@ elif selected == "多专线总览":
 # ==============================================================================
 else:
     tid = selected
-    entry = tracks[tid]
-    cur = _track_currency(tid)
+    cur = track_currencies.get(tid, "CNY")
     cur_sym = "$" if cur == "USD" else "¥"
-    rdir, meta = load_latest_run(tid)
+    rdir_str = all_run_dirs.get(tid)
+    meta = all_run_metas.get(tid)
     sig = all_signals.get(tid)
     acct_path = PAPER_ACCOUNTS_DIR / f"{tid}.json"
     acct = json.loads(acct_path.read_text(encoding="utf-8")) if acct_path.exists() else None
@@ -895,30 +1514,23 @@ else:
     dev_str = (meta or {}).get("device_used", "离线验证")
     render_hero(
         f"🎯 独立专线详情 · {tid} · 训练硬件：{dev_str}",
-        entry.track_name,
+        track_names[tid],
         (meta or {}).get("strategy_summary", "独立精训策略专线，所有收益已扣除真实手续费与滑点。"),
     )
 
-    if rdir is None:
+    if rdir_str is None:
         st.warning(f"专线 `{tid}` 尚未完成训练，请先运行 `python -m core_platform.cli train --track {tid}`。")
         st.stop()
 
-    ms = json.loads((rdir / "metrics_summary.json").read_text(encoding="utf-8"))
+    ms = all_metrics_summary.get(tid) or {}
     test_main = ms["test"][0] if ms.get("test") else {}
-    audit = json.loads((rdir / "audit_checks.json").read_text(encoding="utf-8"))
+    audit = all_audits.get(tid) or {}
     gate_info = audit.get("deployment_gate") or {}
+    nav_df_cached, formulas_cached, trades_tail_cached, total_trades_cached = _load_track_run_artifacts(rdir_str)
 
-    h_left, h_right = st.columns([4, 1.8], vertical_alignment="center")
-    with h_left:
-        if gate_info:
-            g_lvl = "success" if gate_info.get("status") == "DEPLOY_AI" else ("warning" if gate_info.get("status") in ("WATCHLIST", "RESEARCH_ONLY") else "error")
-            render_callout(g_lvl, f"部署门控评级：{gate_info.get('label', '')}", str(gate_info.get("reason", "")))
-    with h_right:
-        render_inline_glossary_popover(
-            "❓ 看不懂本页专业名词？点我",
-            ["ann_return", "sharpe", "max_dd", "blind_test", "ma60_shield", "deploy_gate", "walk_forward"],
-            intro="本页核心体检指标的大白话解释：",
-        )
+    if gate_info:
+        g_lvl = "success" if gate_info.get("status") == "DEPLOY_AI" else ("warning" if gate_info.get("status") in ("WATCHLIST", "RESEARCH_ONLY") else "error")
+        render_callout(g_lvl, f"部署门控评级：{gate_info.get('label', '')}", str(gate_info.get("reason", "")))
 
     # Prominent Compliance & Market Risk Redlines
     alerts = get_track_compliance_alerts(tid, sig=sig, audit_checks=audit)
@@ -949,9 +1561,10 @@ else:
         },
     ])
 
-    tab1, tab2, tab_calc, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab_check, tab_calc, tab3, tab4, tab5 = st.tabs([
         "📈 净值与基线对比",
         "🎯 最新信号与持仓",
+        "🩺 持仓体检(买/卖/不动)",
         "💰 本金与免五实盘试算器",
         "🧠 V2 裁判配权与专家公式",
         "🧾 逐笔交易流水",
@@ -959,39 +1572,40 @@ else:
     ])
 
     with tab1:
-        nav_df = pd.read_csv(rdir / "daily_nav.csv")
-        palette = ["#2563eb", "#94a3b8", "#f59e0b", "#10b981", "#8b5cf6", "#ec4899"]
-        fig = go.Figure()
-        for idx_c, col in enumerate([c for c in nav_df.columns if c.startswith("nav_")]):
-            fig.add_trace(go.Scatter(
-                x=nav_df["date"], y=nav_df[col], mode="lines",
-                name=col[4:],
-                line=dict(
-                    width=3.0 if idx_c == 0 else 1.6,
-                    color=palette[idx_c % len(palette)],
-                    dash="solid" if idx_c == 0 else "dot",
-                ),
-            ))
-        fig.update_layout(title="全区间净值曲线（蓝实线=本策略，虚线=不用 AI 的傻瓜基线）", hovermode="x unified")
-        st.plotly_chart(style_plotly(fig, height=430), width="stretch")
+        nav_df = nav_df_cached
+        if nav_df is not None and not nav_df.empty:
+            palette = ["#2563eb", "#94a3b8", "#f59e0b", "#10b981", "#8b5cf6", "#ec4899"]
+            fig = go.Figure()
+            for idx_c, col in enumerate([c for c in nav_df.columns if c.startswith("nav_")]):
+                fig.add_trace(go.Scatter(
+                    x=nav_df["date"], y=nav_df[col], mode="lines",
+                    name=col[4:],
+                    line=dict(
+                        width=3.0 if idx_c == 0 else 1.6,
+                        color=palette[idx_c % len(palette)],
+                        dash="solid" if idx_c == 0 else "dot",
+                    ),
+                ))
+            fig.update_layout(title="全区间净值曲线（蓝实线=本策略，虚线=不用 AI 的傻瓜基线）", hovermode="x unified")
+            st.plotly_chart(style_plotly(fig, height=430), width="stretch")
 
-        main_col = [c for c in nav_df.columns if c.startswith("nav_")][0]
-        dd = (nav_df[main_col] / nav_df[main_col].cummax() - 1.0) * 100.0
-        fig_dd = px.area(x=nav_df["date"], y=dd, labels={"x": "日期", "y": "回撤 (%)"}, title="主策略历史水下回撤（越浅越安心）")
-        fig_dd.update_traces(line_color="#dc2626", fillcolor="rgba(220,38,38,0.16)")
-        st.plotly_chart(style_plotly(fig_dd, height=260), width="stretch")
+            main_col = [c for c in nav_df.columns if c.startswith("nav_")][0]
+            dd = (nav_df[main_col] / nav_df[main_col].cummax() - 1.0) * 100.0
+            fig_dd = px.area(x=nav_df["date"], y=dd, labels={"x": "日期", "y": "回撤 (%)"}, title="主策略历史水下回撤（越浅越安心）")
+            fig_dd.update_traces(line_color="#dc2626", fillcolor="rgba(220,38,38,0.16)")
+            st.plotly_chart(style_plotly(fig_dd, height=260), width="stretch")
 
         st.markdown('<div class="section-title">📋 盲测集核心指标对比（2024–至今 · 样本外）</div>', unsafe_allow_html=True)
-        st.dataframe(pd.DataFrame(ms.get("test", [])), width="stretch", hide_index=True)
+        render_clean_table(_format_metrics_df(ms.get("test", [])))
 
         wf_info = audit.get("walk_forward") or {}
         if wf_info.get("fold_details"):
             st.markdown(f'<div class="section-title">🔁 三折滚动验证（Walk-Forward vs {wf_info.get("baseline_label", "基准")}）</div>', unsafe_allow_html=True)
-            st.dataframe(pd.DataFrame(wf_info["fold_details"]), width="stretch", hide_index=True)
+            render_clean_table(_format_folds_df(wf_info["fold_details"]))
         seed_rows = audit.get("seed_stability") or []
         if seed_rows:
-            st.markdown('<div class="section-title">🎲 3 种子稳健性检验（看结果是不是蒙出来的）</div>', unsafe_allow_html=True)
-            st.dataframe(pd.DataFrame(seed_rows), width="stretch", hide_index=True)
+            st.markdown(f'<div class="section-title">🎲 {len(seed_rows)} 种子稳健性检验（看结果是不是蒙出来的）</div>', unsafe_allow_html=True)
+            render_clean_table(_format_seeds_df(seed_rows))
 
     with tab2:
         if sig:
@@ -1004,7 +1618,7 @@ else:
 
             if smeta.get("dca_plan"):
                 st.markdown('<div class="section-title">💰 智能定投倍数建议（支付宝 15:00 截止前操作）</div>', unsafe_allow_html=True)
-                st.dataframe(pd.DataFrame(smeta["dca_plan"]), width="stretch", hide_index=True)
+                render_clean_table(pd.DataFrame(smeta["dca_plan"]))
 
             if smeta.get("risk_parity_weights"):
                 st.markdown('<div class="section-title">⚖️ 纯风险平价基线 vs AI 安全围栏微调</div>', unsafe_allow_html=True)
@@ -1023,7 +1637,7 @@ else:
 
             if smeta.get("channel_comparison"):
                 st.markdown('<div class="section-title">🪙 黄金投资渠道成本与收益对比</div>', unsafe_allow_html=True)
-                st.dataframe(pd.DataFrame(smeta["channel_comparison"]), width="stretch", hide_index=True)
+                render_clean_table(pd.DataFrame(smeta["channel_comparison"]))
 
             blocked_items = [c for c in sig["candidate_scores"] if c.get("risk_status") == "BLOCKED"]
             if blocked_items:
@@ -1034,25 +1648,30 @@ else:
                 )
 
             st.markdown('<div class="section-title">📑 全部候选标的打分明细</div>', unsafe_allow_html=True)
-            st.dataframe(pd.DataFrame(sig["candidate_scores"]), width="stretch", hide_index=True)
+            render_clean_table(_format_candidates_df(sig["candidate_scores"]), max_height=460)
             if sig["target_weights"]:
                 pie_df = pd.DataFrame([{"代码": k, "目标权重": v} for k, v in sig["target_weights"].items()])
-                fig_pie = px.pie(pie_df, names="代码", values="目标权重", hole=0.45, title="最新目标仓位分布")
-                st.plotly_chart(style_plotly(fig_pie, height=320), width="stretch")
+                fig_pie = px.pie(pie_df, names="代码", values="目标权重", hole=0.46, title="最新目标仓位分布")
+                fig_pie.update_traces(
+                    textinfo="percent",
+                    textposition="inside",
+                    hovertemplate="<b>%{label}</b><br>目标权重：%{percent}<extra></extra>",
+                )
+                fig_pie = style_plotly(fig_pie, height=340, bottom_margin=82)
+                fig_pie.update_layout(legend=dict(orientation="h", yanchor="top", y=-0.06, xanchor="center", x=0.5, font=dict(size=12)))
+                st.plotly_chart(fig_pie, width="stretch")
         if acct and acct.get("positions"):
             st.markdown('<div class="section-title">📦 模拟盘当前持仓（按最新真实市价估值）</div>', unsafe_allow_html=True)
-            st.dataframe(pd.DataFrame(list(acct["positions"].values())), width="stretch", hide_index=True)
+            render_clean_table(_format_positions_df(list(acct["positions"].values()), cur_sym=cur_sym))
+
+    with tab_check:
+        if not sig:
+            st.info("暂无最新信号，请先运行 `python -m core_platform.cli run-daily --all --offline`。")
+        else:
+            render_holdings_checkup_panel(tid, sig, cur_sym=cur_sym)
 
     with tab_calc:
-        calc_h1, calc_h2 = st.columns([3.2, 2.1], vertical_alignment="center")
-        with calc_h1:
-            st.markdown(f'<div class="section-title">💰 按你的实际本金 + 是否免五 实盘整手与费率试算</div>', unsafe_allow_html=True)
-        with calc_h2:
-            render_inline_glossary_popover(
-                "❓ 啥是「免五」「整手」「低单价替代」？",
-                ["m5", "lot_size", "leftover_cash", "low_price_sub", "fee_slippage", "turnover"],
-                intro="完全看不懂这几个词？点开秒看大白话生活比喻：",
-            )
+        st.markdown('<div class="section-title">💰 按你的实际本金 + 是否免五 实盘整手与费率试算</div>', unsafe_allow_html=True)
 
         if not sig:
             st.info("暂无最新信号，请先运行 `python -m core_platform.cli run-daily --all --offline`。")
@@ -1109,18 +1728,10 @@ else:
                 {"label": "扣除磨损后估算年化", "value": f"{plan['est_real_ann_return']:+.2%}", "sub": f"年总费 {cur_sym}{plan['est_total_fee_yr']:,.0f}", "tone": "good" if plan["est_real_ann_return"] > 0 else "bad"},
             ])
 
-            st.dataframe(_format_order_df(plan["orders"], currency=cur), width="stretch", hide_index=True)
+            render_clean_table(_format_order_df(plan["orders"], currency=cur))
 
     with tab3:
-        f_h1, f_h2 = st.columns([3.5, 1.8], vertical_alignment="center")
-        with f_h1:
-            st.markdown('<div class="section-title">🧠 V2 裁判配权与冠军专家团公式（透明可解释，绝不黑箱）</div>', unsafe_allow_html=True)
-        with f_h2:
-            render_inline_glossary_popover(
-                "❓ 啥是三选手与数学裁判？",
-                ["v2_referee", "staggered_rebal", "ai_ensemble", "blind_test", "baseline"],
-                intro="看懂 V2 架构如何防过拟合与分配投票权：",
-            )
+        st.markdown('<div class="section-title">🧠 V2 裁判配权与冠军专家团公式（透明可解释，绝不黑箱）</div>', unsafe_allow_html=True)
 
         ref_live = audit.get("v2_referee_live") or {}
         if ref_live.get("weights"):
@@ -1156,7 +1767,7 @@ else:
                         "最大回撤": f"{cm.get('max_drawdown', 0):.2%}",
                         "年化换手": f"{cm.get('ann_turnover', 0):.1f}x",
                     })
-                st.dataframe(pd.DataFrame(c_rows), width="stretch", hide_index=True)
+                render_clean_table(pd.DataFrame(c_rows))
 
             ref_hist = audit.get("v2_referee_history") or []
             if ref_hist:
@@ -1174,7 +1785,7 @@ else:
                         "OOF夏普(A/B/C)": f"{hs.get('A', 0):+.2f} / {hs.get('B', 0):+.2f} / {hs.get('C', 0):+.2f}",
                         "A公式数": h_item.get("ensemble_a_size", 0),
                     })
-                st.dataframe(pd.DataFrame(rh_rows), width="stretch", hide_index=True)
+                render_clean_table(pd.DataFrame(rh_rows))
 
             ph = audit.get("phase_robustness") or {}
             if ph:
@@ -1186,8 +1797,7 @@ else:
                 )
 
         st.markdown('<div class="section-title">🔬 选手 A · 实盘短公式专家团</div>', unsafe_allow_html=True)
-        formulas = json.loads((rdir / "ensemble_formulas.json").read_text(encoding="utf-8"))
-        for i, fo in enumerate(formulas, 1):
+        for i, fo in enumerate(formulas_cached, 1):
             with st.expander(
                 f"专家 #{i} ｜ 投票权重 {fo['weight']:.0%} ｜ 验证夏普 {fo['val_metrics'].get('sharpe', 0):.2f} ｜ 盲测夏普 {fo['test_metrics'].get('sharpe', 0):.2f}",
                 expanded=True,
@@ -1196,11 +1806,9 @@ else:
                 st.markdown(f"💬 **大白话解读**：{fo['chinese_explanation']}")
 
     with tab4:
-        tr_path = rdir / "trade_ledger.csv"
-        if tr_path.exists() and tr_path.stat().st_size > 10:
-            tdf = pd.read_csv(tr_path)
-            st.caption(f"共记录 **{len(tdf)}** 笔按真实未复权成交价核算的历史调仓流水（展示最近 200 笔）：")
-            st.dataframe(tdf.tail(200), width="stretch", hide_index=True)
+        if trades_tail_cached is not None and not trades_tail_cached.empty:
+            st.caption(f"共记录 **{total_trades_cached}** 笔按真实未复权成交价核算的历史调仓流水（展示最近 200 笔）：")
+            render_clean_table(_format_trades_df(trades_tail_cached), max_height=480)
         else:
             st.info("无历史交易流水。")
 

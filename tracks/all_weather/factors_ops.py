@@ -9,7 +9,6 @@ from core_platform.core_utils.causal import (
     cs_rank,
     cs_zscore,
     rolling_drawdown,
-    rolling_mad_norm,
     rolling_slope_r2,
     ts_delay,
     ts_mean,

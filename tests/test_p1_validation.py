@@ -13,7 +13,6 @@ import pandas as pd
 from core_platform.contracts import CandidateScore, MarketRules, TrackSignal
 from core_platform.core_utils.validation import (
     build_walk_forward_folds,
-    compute_wf_objective,
     evaluate_deployment_gate,
     rank_average_scores,
     select_diverse_ensemble,

@@ -6,7 +6,6 @@ from functools import partial
 
 import numpy as np
 import pandas as pd
-import torch
 
 from core_platform.core_utils.causal import assert_no_lookahead
 from core_platform.core_utils.v2_engine import (

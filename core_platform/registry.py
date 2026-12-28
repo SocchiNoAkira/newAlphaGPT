@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,14 @@ from typing import Any
 import yaml
 
 from core_platform.paths import TRACKS_DIR
+
+
+def track_sort_key(track_name: str, track_id: str = "") -> tuple[int, str, str]:
+    """Canonical display order: 方案1A -> 1B -> 2 -> 3 -> 4A -> 4B -> 4C -> 5A -> 5B."""
+    m = re.search(r"方案(\d+)([A-Za-z]*)", str(track_name))
+    if m:
+        return (int(m.group(1)), m.group(2).upper(), str(track_id))
+    return (999, "", str(track_id))
 
 
 @dataclass
@@ -47,4 +56,5 @@ def discover_tracks(tracks_root: str | Path | None = None) -> dict[str, TrackEnt
             package=f"tracks.{child.name}",
             config_path=cfg,
         )
-    return entries
+    ordered = sorted(entries.items(), key=lambda kv: track_sort_key(kv[1].track_name, kv[0]))
+    return dict(ordered)

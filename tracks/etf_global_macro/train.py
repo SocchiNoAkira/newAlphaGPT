@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from core_platform.core_utils.causal import assert_no_lookahead, rolling_slope_r2
+from core_platform.core_utils.causal import assert_no_lookahead
 from core_platform.core_utils.v2_engine import (
     ContestantBModel,
     blend_contestant_scores,

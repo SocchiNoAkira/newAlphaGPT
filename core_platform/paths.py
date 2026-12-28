@@ -24,6 +24,7 @@ SIGNALS_DIR: Path = OUTPUTS_DIR / "signals"
 PAPER_ACCOUNTS_DIR: Path = OUTPUTS_DIR / "paper_accounts"
 NOTIFICATIONS_DIR: Path = OUTPUTS_DIR / "notifications"
 COLAB_OUT_DIR: Path = OUTPUTS_DIR / "colab"
+USER_HOLDINGS_DIR: Path = OUTPUTS_DIR / "user_holdings"
 
 
 def resolve_project_path(path: str | Path) -> Path:

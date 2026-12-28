@@ -1,6 +1,7 @@
 """Unified pluggable notification gateway (WeCom, ServerChan, Feishu, DingTalk, Email + Local Archive)."""
 from __future__ import annotations
 
+import json
 import os
 import smtplib
 from abc import ABC, abstractmethod
@@ -11,10 +12,13 @@ from typing import Any
 
 import requests
 
-from core_platform.beginner_advisor import build_starter_portfolios, evaluate_drawdown_circuit_breaker
+from core_platform.beginner_advisor import (
+    build_adaptive_portfolio,
+    evaluate_drawdown_circuit_breaker,
+)
 from core_platform.contracts import PaperTrade, TrackSignal
-from core_platform.paths import NOTIFICATIONS_DIR
-from core_platform.registry import discover_tracks
+from core_platform.paths import MODELS_DIR, NOTIFICATIONS_DIR, RUNS_DIR
+from core_platform.registry import discover_tracks, track_sort_key
 
 
 class BaseNotifier(ABC):
@@ -157,37 +161,71 @@ class NotificationManager:
         title = f"newAlphaGPT 每日量化策略日报（{date_label}）"
         lines: list[str] = []
 
-        # === Top Minimalist Beginner Action Card + Circuit Breaker Summary ===
+        # === Top Adaptive Multi-Track Beginner Summary + Circuit Breaker ===
         sig_dicts = {s.track_id: s.to_dict() for s in signals}
+        cb_by_track: dict[str, dict[str, Any]] = {}
         try:
             cb = evaluate_drawdown_circuit_breaker(discover_tracks())
+            cb_by_track = {item["track_id"]: item for item in cb.get("items", [])}
             lines.append(f"## 🛡️ 组合回撤熔断巡检：{cb['overall_badge']}")
             lines.append(f"- {cb['overall_message']}（黄灯 {cb['warn_count']} 条 / 红灯 {cb['halt_count']} 条）")
             lines.append("")
         except Exception:
             pass
 
-        if "all_weather" in sig_dicts or "etf_global_macro" in sig_dicts or "fund_dca" in sig_dicts:
+        if sig_dicts:
             try:
-                starters = build_starter_portfolios(sig_dicts, capital_alipay=30_000.0, capital_stock=100_000.0, m5_waived=False, use_low_price_sub=True)
-                t2 = starters["stock_5_20w"]
-                t1 = starters["alipay_1_5w"]
-                lines.append("## 🧭 新手极简起步统一清单（每周 5 分钟看这里就够）")
-                if t2["plan"]["orders"]:
-                    ord_str = "、".join(f"{o['名称'].split(' (')[0]} `{o['代码']}` **{o['目标权重']:.0%}**" for o in t2["plan"]["orders"])
-                    lines.append(f"- **5–20 万股票账户（70%全天候 + 30%全球大类，低单价替代）**：{ord_str}")
-                    lines.append(f"  - 10 万本金资金利用率 **{t2['plan']['cash_utilization']:.1%}**；{t2['plan']['verdict_text']}")
-                if t1["orders"]:
-                    a_str = "、".join(f"{o['角色定位']}({o['基金代码']} **{o['目标配比']:.0%}**, 定投{o['本期定投倍数']})" for o in t1["orders"])
-                    lines.append(f"- **1–5 万仅支付宝（全C类零申购费）**：{a_str}")
-                lines.append("- **合规红线**：可转债需 2年经验+10万资产（且当前仅研究）；QDII 溢价 > 3% 严禁追高；A股个股专线当前门控建议改用傻瓜基线。")
+                metrics_by_track: dict[str, dict[str, Any]] = {}
+                for tid in sig_dicts:
+                    dep_p = MODELS_DIR / tid / "deployed_ensemble.json"
+                    if not dep_p.exists():
+                        continue
+                    rid = json.loads(dep_p.read_text(encoding="utf-8")).get("run_id")
+                    ms_p = RUNS_DIR / rid / "metrics_summary.json" if rid else None
+                    if ms_p and ms_p.exists():
+                        ms = json.loads(ms_p.read_text(encoding="utf-8"))
+                        if ms.get("test"):
+                            metrics_by_track[tid] = ms["test"][0]
+
+                lines.append("## 🧭 多专线自适应综合推荐（均衡偏好参考）")
+                for cap_ref in (50_000.0, 100_000.0):
+                    ad = build_adaptive_portfolio(
+                        sig_dicts,
+                        metrics_by_track=metrics_by_track,
+                        cb_by_track=cb_by_track,
+                        capital=cap_ref,
+                        channel="stock_cn",
+                        risk_profile="balanced",
+                    )
+                    if ad["selected_tracks"]:
+                        mix_s = " + ".join(f"{x['short_tag']} {x['weight']:.0%}" for x in ad["selected_tracks"])
+                        lines.append(
+                            f"- **股票/ETF ¥{cap_ref:,.0f}**（{mix_s}，利用率 **{ad['plan']['cash_utilization']:.1%}**，"
+                            f"估算年化 **{ad['plan']['est_real_ann_return']:+.2%}**）"
+                        )
+                ad_ali = build_adaptive_portfolio(
+                    sig_dicts,
+                    metrics_by_track=metrics_by_track,
+                    cb_by_track=cb_by_track,
+                    capital=30_000.0,
+                    channel="alipay_only",
+                    risk_profile="balanced",
+                )
+                if ad_ali["alipay_dca_rows"]:
+                    a_str = "、".join(
+                        f"{o['角色定位']}({o['基金代码']} **{o['目标配比']:.0%}**, 定投{o['本期定投倍数']})"
+                        for o in ad_ali["alipay_dca_rows"]
+                    )
+                    fee_tag = "全C类零申购费" if ad_ali["prefer_c_class"] else "A/C混合底仓"
+                    lines.append(f"- **仅支付宝 ¥30,000（{fee_tag}）**：{a_str}")
+                lines.append("- **合规红线**：可转债需 2年经验+10万资产（且当前仅研究）；QDII 溢价 > 3% 严禁追高；门控未过或红灯熔断专线已自动隔离。")
                 lines.append("")
                 lines.append("---")
                 lines.append("")
             except Exception:
                 pass
 
-        for sig in signals:
+        for sig in sorted(signals, key=lambda s: track_sort_key(s.track_name, s.track_id)):
             meta = sig.metadata or {}
             dep_lbl = str(meta.get("deployment_label") or "").strip()
             dep_txt = f" | 部署评级：**{dep_lbl}**" if dep_lbl else ""

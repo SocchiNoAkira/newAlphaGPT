@@ -1,4 +1,4 @@
-# newAlphaGPT 核心依赖（Python 3.12 推荐，PyTorch 默认走 CPU 版本以避免旧款 GPU CUDA 兼容报错）
+# newAlphaGPT 核心依赖（Python 3.12 推荐；本地负责快照/推理/看板/测试，模型训练仅限 Google Colab CUDA GPU：colab/train_on_colab_gpu.ipynb）
 torch>=2.2.0
 numpy>=1.26.0
 pandas>=2.2.0
