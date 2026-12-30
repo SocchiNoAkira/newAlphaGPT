@@ -41,7 +41,12 @@ def _prepare_us_cache(panel: dict[str, Any]) -> dict[str, Any]:
     years = np.array([int(d[:4]) for d in panel["dates"]], dtype=np.int32)
     iso_cal = pd.to_datetime(panel["dates"]).isocalendar()
     iso_weeks = (iso_cal.year.values.astype(np.int32) * 100 + iso_cal.week.values.astype(np.int32))
-    cache = {"ret_oo": ret_oo, "hc": hc, "ma60": ma60, "vol20": vol20, "slope20": slope20, "years": years, "iso_weeks": iso_weeks}
+    tnx_arr = np.asarray(panel["tnx"], dtype=np.float64) if "tnx" in panel else np.full(t_len, np.nan)
+    tnx_ma60 = pd.Series(tnx_arr).rolling(60, min_periods=15).mean().values if "tnx" in panel else np.full(t_len, np.nan)
+    cache = {
+        "ret_oo": ret_oo, "hc": hc, "ma60": ma60, "vol20": vol20, "slope20": slope20,
+        "years": years, "iso_weeks": iso_weeks, "tnx": tnx_arr, "tnx_ma60": tnx_ma60,
+    }
     panel["_cache"] = cache
     return cache
 
@@ -64,7 +69,20 @@ def compute_target_weights_5a(
     vix = panel["vix"]
     vix_thr = float(cfg["rules"]["vix_panic_threshold"])
     hc, ma60, vol20 = cache["hc"], cache["ma60"], cache["vol20"]
+    tnx, tnx_ma60 = cache["tnx"], cache["tnx_ma60"]
+    rules = cfg.get("rules", {})
+    use_rate_shield = bool(rules.get("bond_rate_shield", False))
+    rate_spike_thr = float(rules.get("bond_rate_spike_bps", 0.25))
+    duration_bond_codes = {"TLT", "IEF"}
     held = set(held_set) if held_set else set()
+
+    def _is_shielded(idx_i: int) -> bool:
+        if np.isfinite(ma60[idx_i, sig_t]) and hc[idx_i, sig_t] < ma60[idx_i, sig_t]:
+            return True
+        if use_rate_shield and codes[idx_i] in duration_bond_codes:
+            if np.isfinite(tnx[sig_t]) and np.isfinite(tnx_ma60[sig_t]) and (tnx[sig_t] > tnx_ma60[sig_t] + rate_spike_thr):
+                return True
+        return False
 
     order = sorted(risky_idxs, key=lambda i: float(score_col[i]), reverse=True)
     rk_map = {idx: r for r, idx in enumerate(order, 1)}
@@ -80,14 +98,14 @@ def compute_target_weights_5a(
     gross = 0.50 if vix[sig_t] > vix_thr else 1.0
     new_w = np.zeros(len(codes), dtype=np.float64)
     for idx_c, i in enumerate(chosen):
-        if np.isfinite(ma60[i, sig_t]) and hc[i, sig_t] < ma60[i, sig_t]:
+        if _is_shielded(i):
             new_w[cash_idx] += w_raw[idx_c] * gross
         else:
             new_w[i] += w_raw[idx_c] * gross
     new_w[cash_idx] += (1.0 - gross)
 
     ranked_info = [
-        (i, float(score_col[i]), bool(np.isfinite(ma60[i, sig_t]) and hc[i, sig_t] < ma60[i, sig_t]))
+        (i, float(score_col[i]), _is_shielded(i))
         for i in order
     ]
     return new_w, ranked_info, gross
@@ -234,11 +252,13 @@ def batch_score_us_tensor(
     risky_idxs = [codes.index(c) for c in cfg["risky_codes"]]
     cash_idx = codes.index(cfg["harbor_cash_code"])
     vix_thr = float(rules["vix_panic_threshold"])
+    use_rate_shield = bool(rules.get("bond_rate_shield", False))
+    rate_spike_thr = float(rules.get("bond_rate_spike_bps", 0.25))
     cost = float(rules["buy_fee_rate"]) + float(rules["slippage_rate"])
     n = len(codes)
 
     g_cache = panel.setdefault("_gpu_cache", {})
-    g_key = ("5a", str(dev), int(tr_s), int(tr_e), rebalance_freq)
+    g_key = ("5a", str(dev), int(tr_s), int(tr_e), rebalance_freq, int(use_rate_shield))
     gc = g_cache.get(g_key)
     if gc is None:
         iso_weeks = cache["iso_weeks"]
@@ -266,7 +286,15 @@ def batch_score_us_tensor(
 
         hc_sub = cache["hc"][:, sig_ts_np]
         ma60_sub = cache["ma60"][:, sig_ts_np]
-        ma60_ok_r = torch.tensor(~(np.isfinite(ma60_sub) & (hc_sub < ma60_sub)), dtype=torch.bool, device=dev)
+        ok_np = ~(np.isfinite(ma60_sub) & (hc_sub < ma60_sub))
+        if use_rate_shield:
+            tnx_sub = cache["tnx"][sig_ts_np]
+            tnx_ma_sub = cache["tnx_ma60"][sig_ts_np]
+            rate_spike = np.isfinite(tnx_sub) & np.isfinite(tnx_ma_sub) & (tnx_sub > tnx_ma_sub + rate_spike_thr)
+            for idx_b, c in enumerate(codes):
+                if c in {"TLT", "IEF"}:
+                    ok_np[idx_b] = ok_np[idx_b] & (~rate_spike)
+        ma60_ok_r = torch.tensor(ok_np, dtype=torch.bool, device=dev)
         inv_vol_r = torch.tensor(1.0 / np.maximum(cache["vol20"][:, sig_ts_np], 0.05), dtype=torch.float32, device=dev)
         vix_gross_py = [0.50 if float(panel["vix"][st]) > vix_thr else 1.0 for st in sig_ts_np]
         ret_oo_rest = torch.tensor(cache["ret_oo"][:, tr_s + 1 : tr_e + 1], dtype=torch.float32, device=dev)

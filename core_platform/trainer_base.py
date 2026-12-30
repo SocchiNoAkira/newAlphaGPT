@@ -456,6 +456,102 @@ def train_rl_population_gpu(
     return per_seed_tops, per_seed_infos
 
 
+def run_fresh_rl_enrichment_gpu(
+    *,
+    track_tag: str,
+    vocab: FormulaVocab,
+    feat_dev: torch.Tensor,
+    mask_dev: torch.Tensor,
+    mask_np: np.ndarray | None,
+    fit_s: int,
+    in_folds: list[dict[str, Any]],
+    tcfg: dict[str, Any],
+    seeds: list[int],
+    steps: int,
+    batch_tensor_score_fn_factory: Callable[[int], Callable[[torch.Tensor, bool, np.random.Generator], torch.Tensor]],
+    sim_single_fold_fn: Callable[[np.ndarray, dict[str, Any]], dict[str, Any]],
+    combine_fn: Callable[[list[np.ndarray]], np.ndarray],
+    chosen_s1: list[dict[str, Any]],
+    device: str | torch.device = "cuda",
+    is_1d: bool = False,
+    dropout_prob: float = 0.0,
+    metric_label: str = "best",
+    max_total: int = 6,
+    max_fresh_add: int = 2,
+    max_score_corr: float = 0.72,
+    min_fresh_sharpe: float = 0.10,
+    subexpr_cache: dict[tuple, torch.Tensor] | None = None,
+) -> list[dict[str, Any]]:
+    """Leak-free Stage-2 fresh Contestant A RL refit on `[fit_s .. in_folds[-1]['train_e']]`.
+
+    Eliminates 3-year formula staleness while remaining 100% out-of-sample on `in_folds[-1]`
+    (strictly purged by 21d before `in_folds[-1]['val_s']`, never touching blind test bars).
+    """
+    from core_platform.core_utils.validation import enrich_fresh_contestant_a
+
+    if len(in_folds) < 2:
+        return chosen_s1
+    rl_end_s1 = int(in_folds[0]["train_e"])
+    fresh_rl_end = int(in_folds[-1]["train_e"])
+    if fresh_rl_end <= rl_end_s1 + 30:
+        return chosen_s1
+
+    fresh_steps = max(15, int(steps) // 2)
+    fresh_score_fn = batch_tensor_score_fn_factory(fresh_rl_end)
+    tops_l, _ = train_rl_population_gpu(
+        track_tag=f"{track_tag}-fresh", arch="looped", vocab=vocab, feat_t=feat_dev, mask_t=mask_dev,
+        tr_s=fit_s, tr_e=fresh_rl_end, tcfg=tcfg, seeds=[sd + 307 for sd in seeds], steps=fresh_steps,
+        batch_tensor_score_fn=fresh_score_fn, device=device, is_1d=is_1d, dropout_prob=dropout_prob,
+        top_n=30, log_every=max(fresh_steps, 10), metric_label=metric_label,
+        allow_eos=True, min_len=2, length_penalty=0.03, subexpr_cache=subexpr_cache,
+    )
+    tops_s, _ = train_rl_population_gpu(
+        track_tag=f"{track_tag}-fresh", arch="standard", vocab=vocab, feat_t=feat_dev, mask_t=mask_dev,
+        tr_s=fit_s, tr_e=fresh_rl_end, tcfg=tcfg, seeds=[sd + 409 for sd in seeds], steps=fresh_steps,
+        batch_tensor_score_fn=fresh_score_fn, device=device, is_1d=is_1d, dropout_prob=dropout_prob,
+        top_n=30, log_every=max(fresh_steps, 10), metric_label=metric_label,
+        allow_eos=True, min_len=2, length_penalty=0.03, subexpr_cache=subexpr_cache,
+    )
+
+    vm = RPNStackVM(vocab)
+    all_keys: list[tuple[int, ...]] = []
+    seen_k: set[tuple[int, ...]] = set()
+    for tops in (tops_l, tops_s):
+        for top_list in tops:
+            for _, toks in top_list:
+                ct = tuple(strip_eos(toks, vocab))
+                if ct and ct not in seen_k:
+                    seen_k.add(ct)
+                    all_keys.append(ct)
+    if not all_keys:
+        return chosen_s1
+
+    mat_cache: dict[tuple[int, ...], np.ndarray] = {}
+    mats_top, v_idxs = vm.execute_batch([list(k) for k in all_keys], feat_dev, tradable_mask=mask_dev, subexpr_cache=subexpr_cache)
+    if mats_top.shape[0] > 0:
+        mats_np = mats_top.detach().cpu().numpy()
+        for j_m, oi in enumerate(v_idxs):
+            mat_cache[all_keys[oi]] = mats_np[j_m][:1] if is_1d else mats_np[j_m]
+
+    fresh_cands: list[dict[str, Any]] = []
+    for p_idx, sd in enumerate(seeds):
+        for tr_sc, toks, arch_n in [(sc, t, "looped+LoRD") for sc, t in tops_l[p_idx]] + [(sc, t, "standard") for sc, t in tops_s[p_idx]]:
+            clean_t = strip_eos(toks, vocab)
+            key = tuple(clean_t)
+            if not key or key not in mat_cache:
+                continue
+            fresh_cands.append({
+                "tokens": clean_t, "arch": arch_n, "train_score": round(float(tr_sc), 4),
+                "mat": mat_cache[key], "seed": sd,
+            })
+
+    return enrich_fresh_contestant_a(
+        chosen_s1, fresh_cands, in_folds[-1], sim_single_fold_fn, combine_fn, mask_np,
+        max_total=max_total, max_fresh_add=max_fresh_add, max_score_corr=max_score_corr,
+        min_fresh_sharpe=min_fresh_sharpe,
+    )
+
+
 def save_track_bundle(
     *,
     track_id: str,

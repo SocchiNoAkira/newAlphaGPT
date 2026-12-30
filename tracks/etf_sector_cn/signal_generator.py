@@ -74,14 +74,25 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
         use_market_switch=bool(rules.get("use_market_switch", True)),
     )
 
+    from tracks.etf_sector_cn.backtest import _prepare_sector_cache
+
+    c_data = _prepare_sector_cache(panel)
+    hc_1b, ma60_1b = c_data["hfq_close"], c_data["ma60"]
+    use_ma60_1b = bool(rules.get("sector_ma60_shield", False))
     candidates: list[CandidateScore] = []
     for rank_i, (idx, sc) in enumerate(ranked, 1):
         code = codes[idx]
+        below_ma = use_ma60_1b and np.isfinite(ma60_1b[idx, t]) and (hc_1b[idx, t] < ma60_1b[idx, t])
+        note_parts = [f"大盘开关总仓位{exp:.0%}"]
+        if below_ma:
+            note_parts.append("跌破60日均线(避险拦截)")
+        elif w_arr[idx] > 1e-4:
+            note_parts.append(f"入选{w_arr[idx]:.0%}")
         candidates.append(CandidateScore(
             code=code, name=names[code], category=cats[code],
             score=round(sc, 4), rank=rank_i,
             raw_close=round(float(raw_close[idx, t]), 4),
-            risk_status="PASS", note=f"大盘开关总仓位{exp:.0%}" + (f" | 入选{w_arr[idx]:.0%}" if w_arr[idx] > 1e-4 else ""),
+            risk_status="PASS", note=" | ".join(note_parts),
         ))
     candidates.append(CandidateScore(
         code=codes[c_idx], name=names[codes[c_idx]], category=cats[codes[c_idx]],

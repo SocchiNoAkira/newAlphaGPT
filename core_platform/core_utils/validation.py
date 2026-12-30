@@ -445,6 +445,89 @@ def evaluate_nested_a_oof(
     return chosen_a, ev_a, nested_sharpes, nested_excess_irs
 
 
+def enrich_fresh_contestant_a(
+    chosen_s1: list[dict[str, Any]],
+    fresh_cands: list[dict[str, Any]],
+    last_fold: dict[str, Any],
+    sim_single_fold_fn: Callable[[np.ndarray, dict[str, Any]], dict[str, Any]],
+    combine_fn: Callable[[list[np.ndarray]], np.ndarray],
+    mask_np: np.ndarray | None,
+    max_total: int = 6,
+    max_fresh_add: int = 2,
+    max_score_corr: float = 0.72,
+    min_fresh_sharpe: float = 0.10,
+    min_cs_std: float = 1e-4,
+) -> list[dict[str, Any]]:
+    """Leak-free Stage-2 Contestant A enrichment strictly OOS-validated on `last_fold`.
+
+    `fresh_cands` must come from an RL search strictly `<= last_fold['train_e']` (purged before
+    `last_fold['val_s']`), so evaluating on `last_fold` is 100% out-of-sample. Merges up to
+    `max_fresh_add` non-clone positive-OOS fresh formulas into `chosen_s1` (capped at `max_total`),
+    eliminating 3-year staleness and single-formula (`ens=1`) collapse without peeking at blind tests.
+    """
+    merged = [dict(x) for x in chosen_s1]
+    if not fresh_cands:
+        return merged
+
+    vs, ve = int(last_fold["val_s"]), int(last_fold["val_e"])
+    existing_keys = {tuple(int(t) for t in x["tokens"]) for x in merged}
+
+    # Baseline OOS Sharpe of Stage-1 ensemble on last_fold
+    if merged:
+        base_mat = combine_fn([x["mat"] for x in merged])
+        cur_sh = float(sim_single_fold_fn(base_mat, last_fold)["metrics"].sharpe)
+    else:
+        cur_sh = -999.0
+
+    # Deduplicate and score fresh candidates strictly OOS on last_fold
+    scored_fresh: list[dict[str, Any]] = []
+    seen_fresh: set[tuple[int, ...]] = set()
+    for cand in fresh_cands:
+        key = tuple(int(t) for t in cand["tokens"])
+        if key in existing_keys or key in seen_fresh:
+            continue
+        seen_fresh.add(key)
+        if _mean_cs_std(cand["mat"], mask_np, vs, ve) < min_cs_std:
+            continue
+        sim_c = sim_single_fold_fn(cand["mat"], last_fold)
+        md_c = sim_c["metrics"].to_dict()
+        sh_c = float(md_c.get("sharpe", -999.0))
+        if np.isfinite(sh_c) and sh_c >= min_fresh_sharpe:
+            item = dict(cand)
+            item["val_metrics"] = md_c
+            item["_last_fold_sharpe"] = sh_c
+            item["stage"] = "fresh_refit"
+            scored_fresh.append(item)
+
+    scored_fresh.sort(key=lambda x: (x["_last_fold_sharpe"], float(x.get("train_score", 0.0))), reverse=True)
+
+    added = 0
+    for cand in scored_fresh:
+        if added >= max_fresh_add or len(merged) >= max_total:
+            break
+        is_clone = False
+        for prev in merged:
+            sc_c = score_matrix_corr(cand["mat"], prev["mat"], mask_np, vs, ve)
+            if abs(sc_c) > max_score_corr:
+                is_clone = True
+                break
+        if is_clone:
+            continue
+        trial_list = merged + [cand]
+        trial_mat = combine_fn([x["mat"] for x in trial_list])
+        trial_sh = float(sim_single_fold_fn(trial_mat, last_fold)["metrics"].sharpe)
+        tol = 0.15 if (len(merged) < 2 and trial_sh > 0.0) else 0.05
+        if trial_sh >= cur_sh - tol:
+            merged.append(cand)
+            added += 1
+            if trial_sh > cur_sh:
+                cur_sh = trial_sh
+
+    for item in merged:
+        item.pop("_last_fold_sharpe", None)
+    return merged
+
+
 def evaluate_deployment_gate(
     wf_ai: dict[str, Any],
     wf_baseline: dict[str, Any],

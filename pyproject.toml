@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "new-alphagpt"
-version = "0.3.0"
+version = "0.2.4"
 description = "Effect-first isolated quant tracks + unified core_platform infrastructure"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"

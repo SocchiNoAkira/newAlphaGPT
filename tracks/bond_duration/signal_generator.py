@@ -98,13 +98,14 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
     if referee_info:
         rw = referee_info["weights"]
         ref_tag = f" [V2裁判权重 A={rw['A']:.0%}/B={rw['B']:.0%}/C={rw['C']:.0%}]"
+    min_hold_days = int((v2_mod or {}).get("winning_min_hold_days", (deployed.get("run_meta") or {}).get("winning_min_hold_days", rules["min_hold_days"])))
     return TrackSignal(
         track_id=cfg["track_id"], track_name=cfg["track_name"], signal_date=panel["dates"][t],
         execute_timing="next_open",
         market_rules=MarketRules(
             t_plus=0, lot_size=100, buy_fee_rate=float(rules["buy_fee_rate"]),
             sell_fee_rate=float(rules["sell_fee_rate"]), slippage_rate=float(rules["slippage_rate"]),
-            min_hold_days=int(rules["min_hold_days"]), allow_short=False, limit_pct=0.10,
+            min_hold_days=min_hold_days, allow_short=False, limit_pct=0.10,
         ),
         target_weights=target_weights, candidate_scores=candidates,
         ensemble_formulas=[f["readable_expr"] for f in formulas],

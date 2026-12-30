@@ -24,14 +24,16 @@ def _prepare_sector_cache(panel: dict[str, Any]) -> dict[str, Any]:
     if "_cached_sector" in panel:
         return panel["_cached_sector"]
     hfq_open = panel["hfq_open"].values.T.astype(np.float64)
+    hfq_close = panel["hfq_close"].values.T.astype(np.float64)
     raw_open = panel["raw_open"].values.T.astype(np.float64)
+    ma60 = _ma_np(hfq_close, 60)
     exposure_arr, breadth_arr = compute_market_exposure(panel)
     oto_rets = compute_open_to_open_rets(hfq_open)
     iso_weeks = [int(d.isocalendar()[0]) * 100 + int(d.isocalendar()[1]) for d in pd.to_datetime(panel["dates"])]
     week_end = np.array([True if t == len(iso_weeks) - 1 else (iso_weeks[t] != iso_weeks[t + 1]) for t in range(len(iso_weeks))], dtype=bool)
     years_arr = np.array([int(d[:4]) for d in panel["dates"]], dtype=np.int32)
     cached = {
-        "hfq_open": hfq_open, "raw_open": raw_open,
+        "hfq_open": hfq_open, "hfq_close": hfq_close, "ma60": ma60, "raw_open": raw_open,
         "exposure_arr": exposure_arr, "breadth_arr": breadth_arr,
         "oto_rets": oto_rets, "week_end": week_end, "years_arr": years_arr,
     }
@@ -91,38 +93,74 @@ def compute_target_weights_1b(
     buffer_rank: int = 5,
     use_market_switch: bool = True,
     dropout_indices: set[int] | None = None,
+    max_per_category: int | None = None,
+    sector_ma60_shield: bool | None = None,
 ) -> tuple[np.ndarray, set[int], list[tuple[int, float]], float, float]:
     """Single source of truth for Track 1B target weights (shared by backtest AND signal_generator!)."""
     cfg = panel["cfg"]
+    rules = cfg.get("rules", {})
     codes = panel["codes"]
+    cats = panel.get("categories") or {}
     c_data = _prepare_sector_cache(panel)
     tradable = panel["tradable_mask"]
     s_idxs = [codes.index(c) for c in cfg["sector_codes"] if not dropout_indices or codes.index(c) not in dropout_indices]
     cash_idx = codes.index(cfg["harbor_cash_code"])
     exposure_arr, breadth_arr = c_data["exposure_arr"], c_data["breadth_arr"]
+    hc, ma60 = c_data["hfq_close"], c_data["ma60"]
     held = set(held_set) if held_set else set()
+
+    max_cat = int(rules.get("max_per_category", 0)) if max_per_category is None else int(max_per_category)
+    use_ma60 = bool(rules.get("sector_ma60_shield", False)) if sector_ma60_shield is None else bool(sector_ma60_shield)
 
     cand = [(i, float(score_col[i])) for i in s_idxs if tradable[i, t] and np.isfinite(score_col[i])]
     cand.sort(key=lambda x: x[1], reverse=True)
     ranked = [x[0] for x in cand]
     rank_pos = {i: r + 1 for r, i in enumerate(ranked)}
 
+    chosen: list[int] = []
+    cat_cnt: dict[str, int] = {}
+
+    def _can_pick(idx: int) -> bool:
+        if max_cat <= 0 or not cats:
+            return True
+        cat = str(cats.get(codes[idx], ""))
+        if not cat:
+            return True
+        return cat_cnt.get(cat, 0) < max_cat
+
+    def _record_pick(idx: int) -> None:
+        chosen.append(idx)
+        if cats:
+            cat = str(cats.get(codes[idx], ""))
+            if cat:
+                cat_cnt[cat] = cat_cnt.get(cat, 0) + 1
+
     kept = sorted([i for i in held if i in rank_pos and rank_pos[i] <= buffer_rank], key=lambda i: rank_pos[i])
-    chosen = kept[:top_k]
+    for i in kept:
+        if len(chosen) >= top_k:
+            break
+        if _can_pick(i):
+            _record_pick(i)
     for i in ranked:
         if len(chosen) >= top_k:
             break
-        if i not in chosen:
-            chosen.append(i)
+        if i not in chosen and _can_pick(i):
+            _record_pick(i)
 
     exp = float(exposure_arr[t]) if use_market_switch else 1.0
     new_w = np.zeros(len(codes), dtype=np.float64)
+    active_held: set[int] = set()
     if chosen and exp > 0:
         per = exp / len(chosen)
         for i in chosen:
-            new_w[i] = per
-    new_w[cash_idx] = max(0.0, 1.0 - new_w.sum())
-    return new_w, (set(chosen) if exp > 0 else set()), cand, exp, float(breadth_arr[t])
+            below_ma60 = use_ma60 and np.isfinite(ma60[i, t]) and (hc[i, t] < ma60[i, t])
+            if below_ma60:
+                new_w[cash_idx] += per
+            else:
+                new_w[i] = per
+                active_held.add(i)
+    new_w[cash_idx] += max(0.0, 1.0 - new_w.sum())
+    return new_w, active_held, cand, exp, float(breadth_arr[t])
 
 
 def simulate_sector_rotation(
@@ -360,12 +398,14 @@ def batch_score_1b_tensor(
     top_k = int(cfg["rules"]["top_k"]) if top_k is None else int(top_k)
     buffer_rank = int(cfg["rules"]["buffer_rank"]) if buffer_rank is None else int(buffer_rank)
     use_sw = bool(cfg["rules"]["use_market_switch"])
+    use_ma60 = bool(cfg["rules"].get("sector_ma60_shield", False))
+    max_cat = int(cfg["rules"].get("max_per_category", 0))
     one_way_cost = float(cfg["rules"]["buy_fee_rate"] + cfg["rules"]["slippage_rate"])
     dom_lim = float(cfg["training"]["dominance_limit"])
     n_codes = len(codes)
 
     g_cache = panel.setdefault("_gpu_cache", {})
-    g_key = ("1b", str(dev), int(start_idx), int(end_idx), rebalance_freq, int(phase_offset))
+    g_key = ("1b", str(dev), int(start_idx), int(end_idx), rebalance_freq, int(phase_offset), int(use_ma60), int(max_cat))
     gc = g_cache.get(g_key)
     if gc is None:
         week_end = c_data["week_end"]
@@ -383,6 +423,18 @@ def batch_score_1b_tensor(
         lengths_np = np.diff(np.append(rebal_arr, n_days))
         rebal_ts_np = start_idx + rebal_arr
         trad_r = torch.tensor(panel["tradable_mask"][:, rebal_ts_np], dtype=torch.bool, device=dev)
+        hc_r = c_data["hfq_close"][:, rebal_ts_np]
+        ma60_r = c_data["ma60"][:, rebal_ts_np]
+        ma60_ok_r = torch.tensor(
+            ~(use_ma60 & np.isfinite(ma60_r) & (hc_r < ma60_r)),
+            dtype=torch.bool, device=dev,
+        )
+        cats_map = panel.get("categories") or {}
+        uniq_cats = sorted({str(cats_map.get(c, "")) for c in codes if cats_map.get(c, "")})
+        cat_to_id = {ct: idx for idx, ct in enumerate(uniq_cats)}
+        cat_ids_np = np.array([cat_to_id.get(str(cats_map.get(c, "")), -1) for c in codes], dtype=np.int64)
+        cat_ids_t = torch.tensor(cat_ids_np, dtype=torch.long, device=dev)
+        n_cats = len(uniq_cats)
         exp_r = torch.tensor(
             c_data["exposure_arr"][rebal_ts_np] if use_sw else np.ones(len(rebal_ts_np)),
             dtype=torch.float32, device=dev,
@@ -393,10 +445,10 @@ def batch_score_1b_tensor(
         lengths_t = torch.tensor(lengths_np, dtype=torch.long, device=dev)
         ys, ye = precompute_year_bounds(c_data["years_arr"][start_idx:end_idx], dev)
         sec_t = torch.tensor(s_idxs, dtype=torch.long, device=dev)
-        gc = (trad_r, exp_r, oto_slice, rebal_ts_t, rebal_ks_t, lengths_t, ys, ye, sec_t)
+        gc = (trad_r, ma60_ok_r, cat_ids_t, n_cats, exp_r, oto_slice, rebal_ts_t, rebal_ks_t, lengths_t, ys, ye, sec_t)
         g_cache[g_key] = gc
 
-    trad_r, exp_r, oto_slice, rebal_ts_t, rebal_ks_t, lengths_t, ys, ye, sec_t = gc
+    trad_r, ma60_ok_r, cat_ids_t, n_cats, exp_r, oto_slice, rebal_ts_t, rebal_ks_t, lengths_t, ys, ye, sec_t = gc
     r_cnt = int(rebal_ts_t.numel())
 
     active_sec = torch.zeros(n_codes, dtype=torch.bool, device=dev)
@@ -427,23 +479,48 @@ def batch_score_1b_tensor(
     for j in range(r_cnt):
         vj = valid_r[:, j].unsqueeze(0)
         kept = held & (rank_pos[:, :, j] <= buffer_rank) & vj
-        slots_rem = (top_k - kept.sum(dim=1)).clamp(min=0)
-        cand_ok = (~kept) & vj
         s_idx_j = sorted_idx[:, :, j]
-        cand_s = torch.gather(cand_ok, 1, s_idx_j)
-        pick_s = cand_s & (torch.cumsum(cand_s.to(torch.long), dim=1) <= slots_rem.unsqueeze(1))
-        pick_orig = torch.zeros_like(kept)
-        pick_orig.scatter_(1, s_idx_j, pick_s)
-        chosen = kept | pick_orig
+        if max_cat > 0 and n_cats > 0:
+            # Enforce max_per_category strictly in rank order across [U] formulas in parallel on GPU
+            chosen = torch.zeros_like(kept)
+            cat_cnt = torch.zeros((u, n_cats), dtype=torch.long, device=dev)
+            tot_cnt = torch.zeros((u,), dtype=torch.long, device=dev)
+            # First process kept (sorted by rank_pos via s_idx_j), then remaining ranked candidates
+            for phase_kept in (True, False):
+                for pos in range(n_codes):
+                    idx_col = s_idx_j[:, pos]  # [U]
+                    if phase_kept:
+                        cand_now = kept.gather(1, idx_col.unsqueeze(1)).squeeze(1)
+                    else:
+                        cand_now = vj.expand(u, n_codes).gather(1, idx_col.unsqueeze(1)).squeeze(1) & (~chosen.gather(1, idx_col.unsqueeze(1)).squeeze(1))
+                    cid = cat_ids_t[idx_col]  # [U]
+                    has_cat = cid >= 0
+                    safe_cid = cid.clamp(min=0)
+                    cur_c = cat_cnt.gather(1, safe_cid.unsqueeze(1)).squeeze(1)
+                    cat_ok = (~has_cat) | (cur_c < max_cat)
+                    pick_now = cand_now & (tot_cnt < top_k) & cat_ok
+                    chosen.scatter_(1, idx_col.unsqueeze(1), chosen.gather(1, idx_col.unsqueeze(1)) | pick_now.unsqueeze(1))
+                    tot_cnt = tot_cnt + pick_now.to(torch.long)
+                    inc_cat = (pick_now & has_cat).to(torch.long)
+                    cat_cnt.scatter_add_(1, safe_cid.unsqueeze(1), inc_cat.unsqueeze(1))
+        else:
+            slots_rem = (top_k - kept.sum(dim=1)).clamp(min=0)
+            cand_ok = (~kept) & vj
+            cand_s = torch.gather(cand_ok, 1, s_idx_j)
+            pick_s = cand_s & (torch.cumsum(cand_s.to(torch.long), dim=1) <= slots_rem.unsqueeze(1))
+            pick_orig = torch.zeros_like(kept)
+            pick_orig.scatter_(1, s_idx_j, pick_s)
+            chosen = kept | pick_orig
 
         ch_f = chosen.to(torch.float32)
         ch_cnt = ch_f.sum(dim=1, keepdim=True).clamp(min=1.0)
         exp_j = exp_r[j]
-        new_w = ch_f * (exp_j / ch_cnt)
+        ok_ma = ma60_ok_r[:, j].unsqueeze(0).to(torch.float32)
+        new_w = ch_f * (exp_j / ch_cnt) * ok_ma
         rem = (1.0 - new_w.sum(dim=1)).clamp(min=0.0)
         new_w[:, cash_idx] = new_w[:, cash_idx] + rem
 
-        held = chosen & (exp_j > 0.0)
+        held = chosen & (exp_j > 0.0) & ma60_ok_r[:, j].unsqueeze(0)
         dw = (new_w - prev_w).abs().sum(dim=1)
         to_r[:, j] = dw * 0.5
         tx_r[:, j] = dw * one_way_cost

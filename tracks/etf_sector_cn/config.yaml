@@ -55,6 +55,8 @@ harbor_cash_code: "511880.SH"
 rules:
   top_k: 3
   buffer_rank: 5
+  max_per_category: 0
+  sector_ma60_shield: true
   rebalance_freq: "weekly"
   use_market_switch: true     # Broad market regime switch (CSI300 vs MA60 + Breadth > MA20)
   regime_ma_window: 60

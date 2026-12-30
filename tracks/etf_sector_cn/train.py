@@ -35,6 +35,7 @@ from core_platform.trainer_base import (
     date_idx,
     describe_device,
     require_cuda_device,
+    run_fresh_rl_enrichment_gpu,
     save_track_bundle,
     train_rl_population_gpu,
 )
@@ -220,6 +221,20 @@ def run_training(
             select_kwargs={"max_size": 5, "min_size": 3, "max_ret_corr": 0.80, "max_score_corr": 0.72, "min_val_sharpe": 0.10},
             bm_fold_navs=bm_fold_navs,
         )
+        chosen_a = run_fresh_rl_enrichment_gpu(
+            track_tag=f"1B-V2:{label}", vocab=VOCAB_1B, feat_dev=feat_dev, mask_dev=mask_dev, mask_np=sector_mask_np,
+            fit_s=fit_s, in_folds=in_folds, tcfg=tcfg, seeds=seeds, steps=steps,
+            batch_tensor_score_fn_factory=lambda end_i: (
+                lambda mats, use_drop, rng: batch_score_1b_tensor(
+                    mats, panel, fit_s, end_i, rebalance_freq=win_freq, use_dropout=use_drop, rng=rng, top_k=win_tk, buffer_rank=win_buf,
+                )
+            ),
+            sim_single_fold_fn=_sim_one_1b,
+            combine_fn=lambda ms: _rank_avg(ms, sector_mask_np),
+            chosen_s1=chosen_a, device=dev, dropout_prob=float(tcfg["dropout_prob"]),
+            max_total=6, max_fresh_add=2, max_score_corr=0.72, min_fresh_sharpe=0.10,
+            subexpr_cache=subexpr_cache,
+        )
         mat_a = _rank_avg([x["mat"] for x in chosen_a], sector_mask_np) if chosen_a else prior_mat.copy()
 
         b_oof_sharpes: list[float] = []
@@ -245,6 +260,7 @@ def run_training(
             oof_excess_ir_by_contestant={"A": nested_a_excess_irs, "B": b_oof_excess_irs, "C": c_oof_excess_irs},
             excess_weight=0.40, knockout_floor=-0.25,
             max_weight_by_contestant={"A": 0.45, "B": 0.55, "C": 0.65}, min_diversification_floor=0.15,
+            underperform_c_margin=0.35,
         )
         print(f"  [1B-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} | eIR={referee['oof_mean_excess_ir']} -> W={referee['weights']}")
         return {

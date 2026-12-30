@@ -72,10 +72,10 @@ def generate_signal(offline_only: bool = True, held_codes: set[str] | None = Non
 
     candidates = []
     shield_cnt = 0
-    for rk, (i, sc, below_ma) in enumerate(ranked_info, 1):
-        if below_ma and rk <= top_k:
+    for rk, (i, sc, shielded) in enumerate(ranked_info, 1):
+        if shielded and rk <= top_k:
             shield_cnt += 1
-        note = "跌破MA60避险" if below_ma else "合格"
+        note = "跌破MA60/利率飙升避险" if shielded else "合格"
         if codes[i] in target_weights:
             note += f" | 目标{target_weights[codes[i]]:.0%}"
         candidates.append(CandidateScore(

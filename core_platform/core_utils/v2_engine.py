@@ -1196,12 +1196,13 @@ def compute_referee_weights(
     knockout_floor: float = 0.0,
     max_weight_by_contestant: dict[str, float] | None = None,
     min_diversification_floor: float = 0.0,
+    underperform_c_margin: float | None = None,
 ) -> dict[str, Any]:
     """Conservative lightweight mathematical referee (NO neural meta-model!).
 
     Reads ONLY out-of-fold post-cost Sharpe ratios (and optional excess IR vs benchmark)
     for contestants A, B, C. Defaults preserve exact legacy behavior when optional
-    excess/diversification arguments are omitted.
+    excess/diversification/underperformance arguments are omitted.
     """
     keys = ("A", "B", "C")
     p_map = {"A": float(prior_weights[0]), "B": float(prior_weights[1]), "C": float(prior_weights[2])}
@@ -1211,12 +1212,13 @@ def compute_referee_weights(
     mean_sh: dict[str, float] = {}
     min_sh: dict[str, float] = {}
     mean_eir: dict[str, float] = {}
+    eff_means: dict[str, float] = {}
     survivors: list[str] = []
 
     for k in keys:
         vals = [float(x) for x in oof_metrics_by_contestant.get(k, []) if np.isfinite(x)]
         if not vals:
-            mean_sh[k], min_sh[k], mean_eir[k], utilities[k] = -1.0, -1.0, 0.0, -2.0
+            mean_sh[k], min_sh[k], mean_eir[k], eff_means[k], utilities[k] = -1.0, -1.0, 0.0, -1.0, -2.0
             continue
         mu = float(np.mean(vals))
         mn = float(np.min(vals))
@@ -1236,6 +1238,7 @@ def compute_referee_weights(
             mean_eir[k] = 0.0
 
         mu_eff = float(np.mean(eff_vals))
+        eff_means[k] = mu_eff
         sd_eff = float(np.std(eff_vals))
         mn_eff = float(np.min(eff_vals))
         u = mu_eff - 0.40 * sd_eff + 0.25 * mn_eff
@@ -1243,6 +1246,27 @@ def compute_referee_weights(
         u_floor = float(knockout_floor) - (0.85 if float(knockout_floor) < 0.0 else 0.15)
         if mu_eff > float(knockout_floor) and u > u_floor:
             survivors.append(k)
+
+    # Optional v0.2.4 lag guard: stop forcing diversification floor onto contestants clearly trailing prior C
+    lagging_contestants: set[str] = set()
+    if underperform_c_margin is not None and "C" in survivors:
+        margin = max(float(underperform_c_margin), 0.05)
+        c_eff = eff_means["C"]
+        c_sh = mean_sh["C"]
+        kept_survivors: list[str] = []
+        for k in survivors:
+            if k == "C":
+                kept_survivors.append(k)
+                continue
+            gap_eff = c_eff - eff_means[k]
+            gap_sh = c_sh - mean_sh[k]
+            # Severe lag vs strong prior C -> knock out cleanly
+            if (gap_eff > 1.5 * margin and gap_sh > margin) or (mean_sh[k] < 0.05 and c_sh >= 0.35):
+                continue
+            if gap_eff > margin or gap_sh > margin:
+                lagging_contestants.add(k)
+            kept_survivors.append(k)
+        survivors = kept_survivors
 
     def _cap_of(k: str) -> float:
         if max_weight_by_contestant is not None and k in max_weight_by_contestant:
@@ -1278,14 +1302,26 @@ def compute_referee_weights(
             for k in survivors
         }
         tot_b = max(sum(blended.values()), 1e-12)
-        cap_sum = sum(_cap_of(k) for k in survivors)
-        eff_caps = {
-            k: (_cap_of(k) if cap_sum >= 1.0 - 1e-9 else max(_cap_of(k), 1.0 / len(survivors)))
+        raw_caps = {
+            k: (min(_cap_of(k), 0.10) if k in lagging_contestants else _cap_of(k))
             for k in survivors
         }
+        cap_sum = sum(raw_caps.values())
+        if cap_sum >= 1.0 - 1e-9:
+            eff_caps = raw_caps
+        else:
+            non_lag = [k for k in survivors if k not in lagging_contestants]
+            if non_lag:
+                extra = (1.0 - cap_sum) / len(non_lag)
+                eff_caps = {k: (min(1.0, raw_caps[k] + extra) if k in non_lag else raw_caps[k]) for k in survivors}
+            else:
+                eff_caps = {k: max(raw_caps[k], 1.0 / len(survivors)) for k in survivors}
         eff_floors = {
-            k: min(float(min_diversification_floor), eff_caps[k], 1.0 / len(survivors))
-            if float(min_diversification_floor) > 0.0 else 0.0
+            k: (
+                0.0
+                if k in lagging_contestants
+                else (min(float(min_diversification_floor), eff_caps[k], 1.0 / len(survivors)) if float(min_diversification_floor) > 0.0 else 0.0)
+            )
             for k in survivors
         }
         w_cur = {k: blended[k] / tot_b for k in survivors}

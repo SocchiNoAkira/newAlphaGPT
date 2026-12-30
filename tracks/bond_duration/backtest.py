@@ -227,6 +227,7 @@ def batch_score_bond_tensor(
     panel: dict[str, Any],
     start_idx: int,
     end_idx: int,
+    min_hold_days: int | None = None,
 ) -> torch.Tensor:
     """Pure-PyTorch batched GPU low-vol bond scorer with anti-cash-gaming floor ([U, N, T] -> [U])."""
     u = scores_b.shape[0]
@@ -246,12 +247,12 @@ def batch_score_bond_tensor(
     short_idx = codes.index(cfg["harbor_short_code"])
     cash_idx = codes.index(cfg["harbor_cash_code"])
     spike_lim = float(rules["vol_spike_ratio"])
-    min_hold = int(rules["min_hold_days"])
+    min_hold = int(rules["min_hold_days"]) if min_hold_days is None else int(min_hold_days)
     top_k = int(rules["top_k"])
     n = len(codes)
 
     g_cache = panel.setdefault("_gpu_cache", {})
-    g_key = ("4a", str(dev), int(start_idx), int(end_idx))
+    g_key = ("4a", str(dev), int(start_idx), int(end_idx), int(min_hold))
     gc = g_cache.get(g_key)
     if gc is None:
         ret_oo_sub = cache["ret_oo"][:, start_idx : end_idx + 1].copy()
@@ -411,15 +412,19 @@ def compute_baselines(panel: dict[str, Any], start_idx: int, end_idx: int) -> di
         return simulate_bond_rotation(sc, panel, start_idx, end_idx, top_k=len(code_list), min_hold_days=20, vol_shield=False, label=label)
 
     ew_nav = np.ones(end_idx - start_idx + 1)
+    cash_idx = codes.index(panel["cfg"]["harbor_cash_code"])
+    cash_nav = np.ones(end_idx - start_idx + 1)
     for k in range(1, len(ew_nav)):
         t = start_idx + k
         v = np.where(mask[:, t - 1])[0]
         ew_nav[k] = ew_nav[k - 1] * (1.0 + (float(np.mean(cache["ret_oo"][v, t])) if len(v) else 0.0))
+        cash_nav[k] = cash_nav[k - 1] * (1.0 + float(cache["ret_oo"][cash_idx, t]))
     ew_s = pd.Series(ew_nav, index=panel["dates"][start_idx : end_idx + 1])
+    cash_s = pd.Series(cash_nav, index=panel["dates"][start_idx : end_idx + 1])
 
     return {
         "ten_yr": _fixed(["511260.SH"], "10年国债一直拿着"),
         "ew": {"nav": ew_s, "metrics": compute_metrics(ew_s, "全债池等权", rf_annual=0.015)},
         "mom60": simulate_bond_rotation(cache["ret60"], panel, start_idx, end_idx, top_k=2, min_hold_days=10, vol_shield=True, label="简单60日动量Top2"),
-        "cash": _fixed(["511880.SH"], "银华日利现金"),
+        "cash": {"nav": cash_s, "metrics": compute_metrics(cash_s, "银华日利现金", rf_annual=0.015)},
     }

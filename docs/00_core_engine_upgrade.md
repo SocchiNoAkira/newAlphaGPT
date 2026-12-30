@@ -1,6 +1,6 @@
 # 00 · 核心架构与平台基座规范（`core_platform/` 实现参考）
 
-> 本文档准确记录 **`v0.3.0`** 版本下 `core_platform/` 通用基座的真实模块结构、跨层数据契约、防作弊校验、Colab CUDA GPU 唯一训练链路以及日常运维引擎的实现细节。
+> 本文档准确记录 **`v0.2.4`** 版本下 `core_platform/` 通用基座的真实模块结构、跨层数据契约、防作弊校验、Colab CUDA GPU 唯一训练链路以及日常运维引擎的实现细节。
 
 ---
 
@@ -67,11 +67,11 @@
   2. cli pack-colab                                 --device cuda --parallel-tracks 0
      -> newAlphaGPT_colab_bundle.zip                --gpu-monitor (自动 9/9 线并行)
                                                  5. cli pack-results
-  6. cli import-colab results.zip  <──────────      -> outputs_colab_results_p2.zip
+  6. cli import-colab results.zip  <──────────      -> outputs_colab_results_v024.zip
      (zip-slip 防护 + 自动刷新本地日报)              (校验 zip 完整并落盘后再断开 GPU)
 ```
 
-- **实测基准（`v0.2.3`）**：Colab Pro **NVIDIA L4**（`22.0 GB` 显存、12 vCPU、52.96 GB RAM，`9/9` 并行 × 5 种子）全量耗时 **`7.37 分钟`（`442.3s`）**，GPU 峰值利用率 `100%`，峰值显存 `17520 / 23034 MB`，零 OOM。
+- **实测基准（`v0.2.4`）**：Colab Pro **NVIDIA L4**（`22.0 GB` 显存，`9/9` 并行 × 5 种子，含第二阶段防泄漏新鲜重训）单线最长耗时 **`9.94 分钟`（`596.6s`）**，未来函数探测 **`9/9` 通过**，9 线平均盲测夏普 **`1.0669`**。
 
 ---
 
@@ -80,10 +80,11 @@
 ```text
 newAlphaGPT/
 ├── README.md
-├── pyproject.toml              # version = "0.3.0"
+├── pyproject.toml              # version = "0.2.4"
 ├── requirements.txt
 ├── .env.example                # 外部推送与可选数据源密钥模板（绝不提交 .env）
 ├── .gitignore                  # 忽略 data_store/、outputs/、.env、*.zip 等
+├── run_dashboard.sh            # macOS / Linux 一键启动监控大屏
 ├── run_dashboard.bat           # Windows 一键启动监控大屏
 ├── colab/
 │   └── train_on_colab_gpu.ipynb
@@ -98,7 +99,7 @@ newAlphaGPT/
 │   ├── fund_dca/               # 4C
 │   ├── us_hk_etf/              # 5A
 │   └── all_weather/            # 5B
-├── tests/                      # 13 个测试文件（85 passed, 1 skipped）
+├── tests/                      # 15 个测试文件（90 passed, 1 skipped）
 ├── docs/                       # 00 ~ 07 完整设计与使用文档
 ├── data_store/snapshots/       # [gitignored] 9 份 SHA-256 离线行情快照
 └── outputs/                    # [gitignored] 本地运行产物
@@ -115,5 +116,5 @@ newAlphaGPT/
     ├── paper_accounts/<track_id>{.json,_nav.csv,_trades.csv}
     ├── notifications/latest_brief.md
     ├── user_holdings/<scope_key>.json             # 本地持仓体检私密存档
-    └── colab/outputs_colab_results_p2.zip         # 当前 v0.2.3 本地备份
+    └── colab/outputs_colab_results_v024.zip       # 当前 v0.2.4 本地备份
 ```

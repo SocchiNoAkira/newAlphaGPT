@@ -40,6 +40,8 @@ rules:
   buffer_rank: 3
   shield_ma_window: 60
   vix_panic_threshold: 35.0
+  bond_rate_shield: true
+  bond_rate_spike_bps: 0.25
   t_plus: 0
   lot_size: 1
   buy_fee_rate: 0.0001

@@ -34,6 +34,7 @@ from core_platform.trainer_base import (
     date_idx,
     describe_device,
     require_cuda_device,
+    run_fresh_rl_enrichment_gpu,
     save_track_bundle,
     train_rl_population_gpu,
 )
@@ -154,7 +155,8 @@ def run_training(
                 for j_m, oi in enumerate(v_idxs):
                     score_cache[all_keys[oi]] = mats_np[j_m]
 
-        pooled_cands, seed_runs_out = [], []
+        pooled_cands: list[dict[str, Any]] = []
+        seed_runs_out: list[dict[str, Any]] = []
         wf_eval_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         for p_idx, sd in enumerate(seeds):
             sd_cands = []
@@ -182,6 +184,17 @@ def run_training(
             select_kwargs={"max_size": 5, "min_size": 3, "max_ret_corr": 0.88, "max_score_corr": 0.72, "min_val_sharpe": 0.20},
             bm_fold_navs=bm_fold_navs,
         )
+        chosen_a = run_fresh_rl_enrichment_gpu(
+            track_tag=f"5B-V2:{label}", vocab=VOCAB_5B, feat_dev=feat_dev, mask_dev=mask_dev, mask_np=None,
+            fit_s=fit_s, in_folds=in_folds, tcfg=tcfg, seeds=seeds, steps=steps,
+            batch_tensor_score_fn_factory=lambda end_i: (
+                lambda mats, _drop, _rng: batch_score_aw_tensor(mats, panel, fit_s, end_i)
+            ),
+            sim_single_fold_fn=_sim_one_5b, combine_fn=_combine_scores,
+            chosen_s1=chosen_a, device=dev,
+            max_total=6, max_fresh_add=2, max_score_corr=0.72, min_fresh_sharpe=0.20,
+            subexpr_cache=subexpr_cache,
+        )
         mat_a = _combine_scores([x["mat"] for x in chosen_a]) if chosen_a else prior_mat.copy()
 
         b_oof_sharpes: list[float] = []
@@ -207,6 +220,7 @@ def run_training(
             oof_excess_ir_by_contestant={"A": nested_a_excess_irs, "B": b_oof_excess_irs, "C": c_oof_excess_irs},
             excess_weight=0.40, knockout_floor=-0.25,
             max_weight_by_contestant={"A": 0.45, "B": 0.55, "C": 0.65}, min_diversification_floor=0.15,
+            underperform_c_margin=0.35,
         )
         print(f"  [5B-V2 Window {label} <= {spec['fit_end_date']}] k_A={len(chosen_a)} | OOF Sh A={referee['oof_mean_sharpes']['A']:+.2f} B={referee['oof_mean_sharpes']['B']:+.2f} C={referee['oof_mean_sharpes']['C']:+.2f} | eIR={referee['oof_mean_excess_ir']} -> W={referee['weights']}")
         return {
